@@ -103,3 +103,24 @@ Baseline after borrow-in-place (Step 3): `/1` 161 ns · 6.19 Melem/s, `/4` 1.57 
 - **H10 — per-acquire `vec![false; N]` heap allocation.** `try_acquire_now` allocates the `tried` buffer every call, even when the first scan admits immediately. Fix: stack array / bitmask, or defer allocation until the first `AtCapacity` fall-through. *Status: to test (minor).*
 
 - **H11 — selection scan reads `available()` × N clusters.** Read-only `Relaxed` loads; no RMW, but touches shared cache lines. Predicted negligible next to H7–H9. *Status: to test.*
+
+## Step 4 results (H7–H9 confirmed)
+
+After `arc-swap` + borrow-in-place + notify-skip (commit `521e3fe`):
+
+| bench | before | after | throughput |
+| --- | --- | --- | --- |
+| `/1`  | 161 ns  | 144 ns   | 6.19 → 6.93 Melem/s |
+| `/4`  | 1.57 µs | 0.685 µs | 2.55 → 5.84 Melem/s |
+| `/16` | 5.22 µs | 2.07 µs  | 3.06 → 7.71 Melem/s |
+
+- **H7 CONFIRMED** — the `RwLock` read was a real shared RMW; `/4` and `/16` both improved ~2.3×.
+- **H8 CONFIRMED** — removing the `Arc<Group>` clone from the hot path helped.
+- **H9 CONFIRMED** — notify-skip removed a per-release RMW.
+- No hypothesis refuted this round. Target remains 3× starter `/16` ≈ 10.05 Melem/s (now at 7.71, ~77%).
+
+New hypotheses surfaced while reading the post-Step-4 hot path:
+
+- **H12 — per-acquire heap allocations + pool `Arc` clone.** `try_acquire_now` allocates `group.to_string()` and `cluster.name.clone()` (two `String` allocations) and does `Arc::clone(self)` (a shared pool-refcount `fetch_add`) for every admitted permit. Fix: `Permit` holds `Arc<Group>` + `Arc<ClusterState>`; `cluster()` returns `&state.name`. *Status: to test (Step 5).*
+
+- **H13 — release does an O(N) name scan.** `release` runs `clusters.iter().find(|c| c.name == cluster)` (String compares) per release. Fix: with `Permit` holding `Arc<ClusterState>`, release decrements directly (O(1)) — no scan, no group lookup. *Status: to test (Step 5).*
