@@ -1,5 +1,25 @@
 # Notes
 
+## Approach (how we tackled each issue)
+
+- **Checked arithmetic.** Every arithmetic operation on the hot path uses
+  `checked_*` (`checked_add` / `checked_sub`); overflow is an error, not a silent
+  wrap. `available()` → `AvailableError::Underflow`, `try_increment` →
+  `IncrementError::Overflow` (plus `AtCapacity`), `decrement` →
+  `DecrementError::Underflow`, admissions `+= 1` → `AdmissionsError::Overflow`.
+
+- **Error handling, public API unchanged.** Each fallible internal function has
+  its own `thiserror` enum and returns `Result`. The public API keeps its exact
+  signatures and handles errors at the boundary — `try_acquire` maps to
+  `AcquireError`, `running` → `None` on a miss, `admissions` → `0`, and
+  `set_max_running` / `reconcile` / `Permit::release` panic. Public API is stable
+  (README "keep the public API" rule); only the implementation changed.
+
+- **Bench-hypothesis tests written before optimization.** Criterion benches that
+  isolate the Part 2 bottleneck hypotheses H1–H6, so every future fix can be
+  measured before/after: `benches/bottlenecks.rs` (config-based, no feature) and
+  `benches/internals.rs` (micro-benches gated by `--features bench`).
+
 ## Part 1: Incidents
 
 | Incident | Root cause | Reproducing test | Fix |
