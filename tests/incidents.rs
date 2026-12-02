@@ -136,18 +136,38 @@ fn running_count_recovers_after_concurrent_traffic() {
 fn lowering_capacity_while_busy_must_not_panic_or_wedge_the_group() {
     let pool = pool(&[("a", 40), ("b", 10)]);
 
-    // The least-loaded picker greedily drains the most-available cluster, so
-    // these 40 acquisitions all land on `a`; `b` stays idle.
-    let held: Vec<_> = (0..40).map(|_| pool.try_acquire("g").unwrap()).collect();
+    // Fill the whole group to its cap so `a` is genuinely at 40 running queries.
+    // (The least-loaded picker *spreads* across clusters; it does not greedily
+    // fill one, so we fill the full 50-slot capacity and then free `b`.)
+    let mut held_a: Vec<_> = Vec::new();
+    let mut held_b: Vec<_> = Vec::new();
+    for _ in 0..50 {
+        let permit = pool.try_acquire("g").unwrap();
+        if permit.cluster() == "b" {
+            held_b.push(permit);
+        } else {
+            held_a.push(permit);
+        }
+    }
+    assert_eq!(held_a.len(), 40);
+    assert_eq!(held_b.len(), 10);
     assert_eq!(pool.running("g", "a"), Some(40));
-    assert_eq!(pool.running("g", "b"), Some(0));
+    assert_eq!(pool.running("g", "b"), Some(10));
 
-    // Operator cuts capacity below the live running count.
+    // Operator cuts capacity below the live running count while busy.
     pool.set_max_running("g", "a", 10);
 
-    // Must not panic (debug underflow) and must still admit to the idle `b`
-    // (release build currently returns Busy because the corrupted `a` candidate
-    // wins `pick` and then fails its increment).
+    // `b`'s queries finish, leaving it idle with 10 free slots; `held_a` keeps
+    // `a` pinned at 40 running (now over its new cap of 10).
+    for permit in held_b {
+        permit.release();
+    }
+    assert_eq!(pool.running("g", "b"), Some(0));
+
+    // Must not panic (debug underflow in `available` for `a`: 10 - 40) and must
+    // still admit to the idle `b`. The starter code panics in debug, and in
+    // release returns Busy because the wrapped `a` candidate wins `pick` and its
+    // `try_increment` fails.
     let result = pool.try_acquire("g");
     assert!(
         result.is_ok(),
@@ -156,7 +176,7 @@ fn lowering_capacity_while_busy_must_not_panic_or_wedge_the_group() {
     );
     assert_eq!(result.unwrap().cluster(), "b");
 
-    drop(held);
+    drop(held_a);
 }
 
 /// INC-3 — busy with free capacity.
