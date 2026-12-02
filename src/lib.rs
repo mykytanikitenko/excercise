@@ -55,13 +55,8 @@ pub enum AcquireError {
 
 // ---------------------------------------------------------------------------
 // Private error types.
-//
-// Public signatures are frozen (README: "keep the public API"), so these errors
-// cannot be part of the public surface. Every *fallible* private function gets
-// its own error enum; near-identical enums are intentional and cheap.
 // ---------------------------------------------------------------------------
 
-/// Error from `ClusterState::try_increment`.
 #[derive(Debug, Error)]
 enum IncrementError {
     #[error("cluster is at capacity")]
@@ -70,14 +65,12 @@ enum IncrementError {
     Overflow,
 }
 
-/// Error from `ClusterPool::clusters`.
 #[derive(Debug, Error)]
 enum ClustersError {
     #[error("unknown group `{0}`")]
     UnknownGroup(String),
 }
 
-/// Error from `ClusterPool::find`.
 #[derive(Debug, Error)]
 enum FindError {
     #[error(transparent)]
@@ -86,35 +79,30 @@ enum FindError {
     UnknownCluster { group: String, cluster: String },
 }
 
-/// Error from `ClusterPool::set_max_running_inner`.
 #[derive(Debug, Error)]
 enum SetMaxRunningError {
     #[error(transparent)]
     Find(#[from] FindError),
 }
 
-/// Error from `ClusterPool::reconcile_inner`.
 #[derive(Debug, Error)]
 enum ReconcileError {
     #[error(transparent)]
     Find(#[from] FindError),
 }
 
-/// Error from `ClusterState::available`.
 #[derive(Debug, Error)]
 enum AvailableError {
     #[error("running ({running}) exceeds max_running ({max})")]
     Underflow { running: u64, max: u64 },
 }
 
-/// Error from `ClusterState::decrement`.
 #[derive(Debug, Error)]
 enum DecrementError {
     #[error("running count underflow: releasing below zero")]
     Underflow,
 }
 
-/// Error from `ClusterPool::record_admission`.
 #[derive(Debug, Error)]
 enum AdmissionsError {
     #[error("admissions counter overflow")]
@@ -152,16 +140,26 @@ impl ClusterState {
             .ok_or(AvailableError::Underflow { running, max })
     }
 
+    /// Atomically reserve one slot, or fail with `AtCapacity` if the cluster is full.
     fn try_increment(&self) -> Result<(), IncrementError> {
-        let current = self.running.load(Ordering::Relaxed);
-        if current >= self.max_running() {
-            return Err(IncrementError::AtCapacity);
+        let max = self.max_running();
+        let mut current = self.running.load(Ordering::Relaxed);
+        loop {
+            if current >= max {
+                return Err(IncrementError::AtCapacity);
+            }
+            let next = current.checked_add(1).ok_or(IncrementError::Overflow)?;
+            match self
+                .running
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
         }
-        let next = current.checked_add(1).ok_or(IncrementError::Overflow)?;
-        self.running.store(next, Ordering::Relaxed);
-        Ok(())
     }
 
+    /// Atomically release one slot, or fail with `Underflow` if none are held.
     fn decrement(&self) -> Result<(), DecrementError> {
         let mut current = self.running.load(Ordering::Relaxed);
         loop {
@@ -185,15 +183,6 @@ struct Candidate {
     available: u64,
 }
 
-/// Least-loaded selection: the candidate with the most free slots wins.
-fn pick(candidates: &[Candidate]) -> Option<usize> {
-    candidates
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, c)| c.available)
-        .map(|(i, _)| i)
-}
-
 pub struct ClusterPool {
     groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
     admissions: Mutex<HashMap<String, u64>>,
@@ -207,12 +196,6 @@ impl ClusterPool {
         })
     }
 
-    // -- lock helpers.
-    //
-    // `RwLock::read`/`write` and `Mutex::lock` return `Result<Guard, PoisonError>`.
-    // Poison only means a thread panicked while holding the lock; the guard is
-    // still usable, so we recover it (`into_inner`) instead of panicking.
-
     fn read_groups(&self) -> RwLockReadGuard<'_, HashMap<String, Vec<Arc<ClusterState>>>> {
         self.groups.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -224,8 +207,6 @@ impl ClusterPool {
     fn lock_admissions(&self) -> MutexGuard<'_, HashMap<String, u64>> {
         self.admissions.lock().unwrap_or_else(|p| p.into_inner())
     }
-
-    // -- private fallible helpers (one error enum each).
 
     fn clusters(&self, group: &str) -> Result<Vec<Arc<ClusterState>>, ClustersError> {
         self.read_groups()
@@ -265,8 +246,6 @@ impl ClusterPool {
         F: FnOnce() -> Fut,
         Fut: Future<Output = u64>,
     {
-        // Fetch first, matching the original order (the engine count is fetched
-        // even when the cluster is unknown).
         let target = fetch().await;
         let state = self.find(group, cluster)?;
         state.running.store(target, Ordering::Relaxed);
@@ -289,16 +268,20 @@ impl ClusterPool {
         Ok(())
     }
 
-    // -- public API (signatures frozen; thin wrappers over the helpers).
-
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
         let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
 
-        let candidates: Vec<Candidate> = clusters
+        // Least-loaded candidates first. A cluster whose running count exceeds its
+        // (possibly just lowered) max_running has zero free slots: `available()`
+        // reports that as an `Underflow` error, handled here rather than panicked.
+        let mut candidates: Vec<Candidate> = clusters
             .iter()
             .map(|c| {
-                let available = c.available().unwrap_or_else(|e| panic!("{e}"));
+                let available = match c.available() {
+                    Ok(a) => a,
+                    Err(AvailableError::Underflow { .. }) => 0,
+                };
                 Candidate {
                     name: c.name.clone(),
                     available,
@@ -307,26 +290,33 @@ impl ClusterPool {
             .filter(|c| c.available > 0)
             .collect();
 
-        let chosen = pick(&candidates).ok_or(AcquireError::Busy)?;
-        let name = candidates[chosen].name.clone();
-        let state = clusters
-            .iter()
-            .find(|c| c.name == name)
-            .ok_or(AcquireError::Busy)?;
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.available));
 
-        state.try_increment().map_err(|e| match e {
-            IncrementError::AtCapacity => AcquireError::Busy,
-            IncrementError::Overflow => panic!("running count overflow on increment"),
-        })?;
+        // Try each candidate in turn. A candidate can fill up between the snapshot
+        // and the increment (another caller won the race); fall through to the next
+        // rather than returning Busy while a sibling still has a free slot.
+        for candidate in &candidates {
+            let state = clusters
+                .iter()
+                .find(|c| c.name == candidate.name)
+                .expect("candidate name came from clusters");
+            match state.try_increment() {
+                Ok(()) => {
+                    self.record_admission(group, &candidate.name)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                    return Ok(Permit {
+                        pool: Arc::clone(self),
+                        group: group.to_string(),
+                        cluster: candidate.name.clone(),
+                        released: false,
+                    });
+                }
+                Err(IncrementError::AtCapacity) => continue,
+                Err(IncrementError::Overflow) => panic!("running count overflow on increment"),
+            }
+        }
 
-        self.record_admission(group, &name)
-            .unwrap_or_else(|e| panic!("{e}"));
-
-        Ok(Permit {
-            pool: Arc::clone(self),
-            group: group.to_string(),
-            cluster: name,
-        })
+        Err(AcquireError::Busy)
     }
 
     /// Part 3: like `try_acquire`, but wait up to `wait` for a slot to free up.
@@ -360,22 +350,16 @@ impl ClusterPool {
 
     /// Admin API: change a cluster's capacity at runtime.
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
-        // Fail loudly on a typo'd/stale name: a silent no-op here is how an
-        // operator believes they cut capacity when they did not (see INC-2).
         self.set_max_running_inner(group, cluster, max_running)
             .expect("set_max_running on unknown group/cluster");
     }
 
     /// Bonus: swap in a new config while queries are in flight.
-    ///
-    /// A cluster keeps its identity across reloads by (group, name). Clusters removed
-    /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
         *self.write_groups() = build_groups(&config);
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
-    /// `fetch` asks the engine how many queries it is running; it is slow.
     pub async fn reconcile<F, Fut>(&self, group: &str, cluster: &str, fetch: F)
     where
         F: FnOnce() -> Fut,
@@ -403,6 +387,7 @@ pub struct Permit {
     pool: Arc<ClusterPool>,
     group: String,
     cluster: String,
+    released: bool,
 }
 
 impl Permit {
@@ -411,12 +396,27 @@ impl Permit {
     }
 
     /// Give the slot back once the query has finished.
-    pub fn release(self) {
-        // Underflow means the counter lost increments and is releasing below
-        // zero — an invariant violation the frozen `release` signature cannot
-        // carry, so fail loudly.
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    /// Return the slot exactly once: both an explicit `release` and the eventual
+    /// drop route through here, and the flag makes the operation idempotent.
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        // Underflow means the counter lost increments and is releasing below zero —
+        // an invariant violation the frozen `release` signature cannot carry, so fail loudly.
         self.pool
             .release(&self.group, &self.cluster)
             .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.release_inner();
     }
 }
