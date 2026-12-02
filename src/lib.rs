@@ -332,22 +332,6 @@ impl ClusterPool {
         Ok(())
     }
 
-    fn release(&self, group: &str, cluster: &str) -> Result<(), DecrementError> {
-        // Releasing a permit for a cluster removed since (reload) is a legit no-op.
-        let guard = self.groups.load();
-        if let Some(g) = guard.get(group) {
-            if let Some(state) = g.clusters.iter().find(|c| c.name == cluster) {
-                state.decrement()?;
-                // Wake one parked waiter only if any are actually waiting: with no
-                // waiters, notify_one() still bumps the Notify atomic for nothing.
-                if g.waiters.load(Ordering::Relaxed) > 0 {
-                    g.notify.notify_one();
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Snapshot each cluster's free capacity. A cluster whose running count exceeds
     /// its (possibly just lowered) max_running has zero free slots: `available()`
     /// reports that as an `Underflow` error, handled here rather than panicked.
@@ -377,20 +361,19 @@ impl ClusterPool {
         let guard = self.groups.load();
         let g = guard.get(group).ok_or(AcquireError::UnknownGroup)?;
         let clusters = &g.clusters;
-        let mut tried = vec![false; clusters.len()];
-
         loop {
-            // Least-loaded selection: on each pass pick the untried cluster with the
-            // most free slots. A cluster whose running count exceeds its (possibly just
-            // lowered) max_running reads as 0 free slots via `unwrap_or(0)` (the INC-2
-            // behavior). No candidate allocation, no sort, no name clone until a winner
-            // is chosen.
+            // Filtered rescan: skip any cluster with no free slots. A cluster whose
+            // running count exceeds its (possibly just lowered) max_running reads as 0
+            // via `unwrap_or(0)` (the INC-2 behavior), so it is naturally skipped.
+            // No `tried` tracking is needed: a cluster that fails `try_increment` is
+            // now full, reads `available == 0`, and is skipped on the next pass (the
+            // INC-3 fall-through). No candidate allocation, no sort, no name clone.
             let mut best: Option<(usize, u64)> = None;
             for (i, cluster) in clusters.iter().enumerate() {
-                if tried[i] {
+                let available = cluster.available().unwrap_or(0);
+                if available == 0 {
                     continue;
                 }
-                let available = cluster.available().unwrap_or(0);
                 if best.map_or(true, |(_, best_avail)| available > best_avail) {
                     best = Some((i, available));
                 }
@@ -402,20 +385,19 @@ impl ClusterPool {
             };
 
             // A cluster can fill up between the scan and the increment (another caller
-            // won the race); mark it tried and rescan rather than returning Busy while a
-            // sibling still has a free slot.
+            // won the race); rescan rather than returning Busy while a sibling still
+            // has a free slot.
             match clusters[i].try_increment() {
                 Ok(()) => {
                     self.record_admission(&clusters[i])
                         .unwrap_or_else(|e| panic!("{e}"));
                     return Ok(Some(Permit {
-                        pool: Arc::clone(self),
-                        group: group.to_string(),
-                        cluster: clusters[i].name.clone(),
+                        group: Arc::clone(g),
+                        state: Arc::clone(&clusters[i]),
                         released: false,
                     }));
                 }
-                Err(IncrementError::AtCapacity) => tried[i] = true,
+                Err(IncrementError::AtCapacity) => continue,
                 Err(IncrementError::Overflow) => panic!("running count overflow on increment"),
             }
         }
@@ -576,15 +558,14 @@ fn build_groups(config: &PoolConfig) -> HashMap<String, Arc<Group>> {
 
 /// Proof of admission. The holder may run one query on `cluster()`.
 pub struct Permit {
-    pool: Arc<ClusterPool>,
-    group: String,
-    cluster: String,
+    group: Arc<Group>,
+    state: Arc<ClusterState>,
     released: bool,
 }
 
 impl Permit {
     pub fn cluster(&self) -> &str {
-        &self.cluster
+        &self.state.name
     }
 
     /// Give the slot back once the query has finished.
@@ -601,9 +582,14 @@ impl Permit {
         self.released = true;
         // Underflow means the counter lost increments and is releasing below zero —
         // an invariant violation the frozen `release` signature cannot carry, so fail loudly.
-        self.pool
-            .release(&self.group, &self.cluster)
+        self.state
+            .decrement()
             .unwrap_or_else(|e| panic!("{e}"));
+        // Wake one parked waiter only if any are actually waiting: with no waiters,
+        // notify_one() still bumps the Notify atomic for nothing.
+        if self.group.waiters.load(Ordering::Relaxed) > 0 {
+            self.group.notify.notify_one();
+        }
     }
 }
 
