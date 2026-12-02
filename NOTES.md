@@ -124,3 +124,18 @@ New hypotheses surfaced while reading the post-Step-4 hot path:
 - **H12 — per-acquire heap allocations + pool `Arc` clone.** `try_acquire_now` allocates `group.to_string()` and `cluster.name.clone()` (two `String` allocations) and does `Arc::clone(self)` (a shared pool-refcount `fetch_add`) for every admitted permit. Fix: `Permit` holds `Arc<Group>` + `Arc<ClusterState>`; `cluster()` returns `&state.name`. *Status: to test (Step 5).*
 
 - **H13 — release does an O(N) name scan.** `release` runs `clusters.iter().find(|c| c.name == cluster)` (String compares) per release. Fix: with `Permit` holding `Arc<ClusterState>`, release decrements directly (O(1)) — no scan, no group lookup. *Status: to test (Step 5).*
+
+## Step 5 results (H10 confirmed; H12/H13 single-thread only)
+
+After zero-alloc O(1) acquire/release (commit `2645e17`):
+
+| bench | before   | after   | throughput |
+| --- | --- | --- | --- |
+| `/1`  | 144 ns   | 93.4 ns | 6.93 → 10.71 Melem/s |
+| `/4`  | 0.685 µs | 0.70 µs | 5.84 → 5.72 Melem/s |
+| `/16` | 2.07 µs  | 2.17 µs | 7.71 → 7.38 Melem/s |
+
+- **H10 CONFIRMED** — dropping the `vec![false; N]` buffer, the two per-acquire `String` clones, and the pool `Arc` clone cut the single-thread hot path 144 → 93.4 ns (+54% throughput).
+- **H12/H13 PARTIAL — mostly refuted for multi-thread.** Removing the allocations helped `/1` but `/4` and `/16` are flat-to-slightly-slower. Lesson (same as Step 2's mutex removal): single-thread micro-costs do not predict 16-thread behavior. The multi-thread bottleneck is contention, not allocation.
+
+**H11 remains the open bottleneck** — `running` CAS contention in `try_increment`/`decrement` when many threads target the same least-loaded cluster.
