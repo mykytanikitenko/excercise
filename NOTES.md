@@ -82,10 +82,6 @@ Implemented `acquire_timeout` and `queued` with a per-group `tokio::sync::Notify
 
 Result: `tests/waiting.rs` 6/6 green (immediate, unknown-group, release-wakeup, timeout, cancel-leaves-queue, no lost wakeups under 200 callers).
 
-## Part 4: Global admission across 6 pods
-
-## Bonus: INC-5 and INC-6
-
 ## Before shipping, I would still want
 
 -
