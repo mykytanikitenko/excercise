@@ -41,6 +41,8 @@ Machine (CPU and core count): 11th Gen Intel(R) Core(TM) i9-11950H @ 2.60GHz, 16
 
 > Note: the pre-optimization numbers (measured right after the incident fixes) regressed because the correctness fixes (CAS loop, checked arithmetic, `Drop`) cost throughput; the "After" column above is the final optimized result, which beats the starter across the board. The "After" figures are re-measured on the final post-bonus code: INC-6's reload fix restored `Vec<Arc<ClusterState>>` (undoing H14's contiguous `Vec<ClusterState>`), costing ~9% on `/1` and ~7% on `/16` versus the H14-only number recorded in Step 8 below.
 
+**Final speedup vs starter:** `/1` 9.6×, `/4` 2.1×, `/16` 2.3×. The uncontended single acquire is ~10× faster (779 → 81 ns); the contended 16-thread path is 2.3× (4.78 → 2.11 µs) — the shared `running` CAS (H11) is the floor.
+
 Changes, and why each one helps (or didn't):
 
 - **Inline single-pass least-loaded selection (H3/H4).** Replaced
@@ -203,6 +205,14 @@ Removing the `Arc<ClusterState>` clone + drop (2 refcount RMWs/iter) paid off on
 > Post-bonus: INC-6 reverted `Vec<ClusterState>` → `Vec<Arc<ClusterState>>`, so the final `/1` is 81 ns, not the 73 ns above — see the Part 2 table and the Bonus section.
 
 **H15 (Semaphore vs CAS) — REFUTED.** Contention micro-bench, 8 threads: raw `AtomicU64` CAS loop 687 ns · 11.64 Melem/s vs `tokio::sync::Semaphore` try_acquire+drop 1.75 µs · 4.58 Melem/s (~2.5× slower). A tokio `Semaphore` hits the same shared atomic and adds `Permit` alloc + waitlist bookkeeping on top. No primitive dodges counter contention.
+
+## Further optimization directions (requires research)
+
+The multi-thread gap is contention on the shared `running` counter, not algorithmic waste. Closing it toward the single-thread 9.6× means restructuring away from shared mutable state rather than micro-optimizing the current design. These are speculative and none are yet measured — *requires research*:
+
+- **Share-nothing admission.** Give each worker (or query slot) its own per-cluster slot counter so acquire/release never touch a shared cache line; the global `running` becomes an aggregate read on `available()`/metrics instead of the admission primitive. This is the largest potential win but is a redesign of the `AdmissionControl` internals *and* the public `reconcile`/`reload` semantics.
+- **Thread-per-core runtime + CPU pinning.** Pin workers to cores (`core_affinity`, or a thread-per-core runtime) so a worker's counter stays in its own L1/L2. Combined with share-nothing, this removes the cross-core cache-line bouncing that dominates `/16`. Requires an explicit thread/runtime model instead of `tokio`'s work-stealing default.
+- **More careful allocation on the hot path.** The hot path is already allocation-free (index-based `Permit`, no `Vec`/`String` per acquire). Remaining candidates are a `Permit` slab/arena or a fixed per-thread cache — marginal (single-digit-percent at most), and only meaningful once contention is gone.
 
 ## Part 4: Scaling to 6 pods
 
