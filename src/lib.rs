@@ -325,10 +325,13 @@ impl ClusterPool {
     }
 
     fn record_admission(&self, state: &ClusterState) -> Result<(), AdmissionsError> {
-        state
-            .admissions
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
-            .map_err(|_| AdmissionsError::Overflow)?;
+        // Single RMW (no CAS retry loop under contention). `fetch_add` returns
+        // the previous value; overflow is exactly the previous value being
+        // u64::MAX (adding 1 wraps).
+        let prev = state.admissions.fetch_add(1, Ordering::Relaxed);
+        if prev == u64::MAX {
+            return Err(AdmissionsError::Overflow);
+        }
         Ok(())
     }
 
@@ -641,7 +644,7 @@ pub mod bench {
 
 #[cfg(feature = "bench")]
 impl ClusterPool {
-    /// H1 — per-cluster atomic admissions increment (relaxed `fetch_update`).
+    /// H1 — per-cluster atomic admissions increment (relaxed `fetch_add`).
     pub fn bench_record_admission(&self, group: &str, cluster: &str) {
         if let Some(g) = self.group_arc(group) {
             if let Some(state) = g.clusters.iter().find(|c| c.name == cluster) {
