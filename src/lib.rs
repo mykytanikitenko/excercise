@@ -10,10 +10,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -155,18 +153,6 @@ enum DecrementError {
 enum AdmissionsError {
     #[error("admissions counter overflow")]
     Overflow,
-}
-
-thread_local! {
-    /// Per-thread tie-break salt. Each thread starts its least-loaded scan at a
-    /// different offset, so equally-loaded clusters spread concurrent acquirers
-    /// instead of herding onto the first one. This deliberately makes the
-    /// tie-break non-deterministic *across* threads (deterministic per-thread).
-    static TIE_SALT: u64 = {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        thread::current().id().hash(&mut hasher);
-        hasher.finish()
-    };
 }
 
 #[derive(Debug)]
@@ -378,11 +364,6 @@ impl ClusterPool {
         let guard = self.groups.load();
         let g = guard.get(group).ok_or(AcquireError::UnknownGroup)?;
         let clusters = &g.clusters;
-        let n = clusters.len();
-        if n == 0 {
-            return Ok(None);
-        }
-        let offset = TIE_SALT.with(|s| (*s % n as u64) as usize);
         loop {
             // Filtered rescan: skip any cluster with no free slots. A cluster whose
             // running count exceeds its (possibly just lowered) max_running reads as 0
@@ -390,12 +371,8 @@ impl ClusterPool {
             // No `tried` tracking is needed: a cluster that fails `try_increment` is
             // now full, reads `available == 0`, and is skipped on the next pass (the
             // INC-3 fall-through). No candidate allocation, no sort, no name clone.
-            // The scan starts at a per-thread offset so equally-loaded clusters
-            // spread concurrent acquirers instead of herding onto the first one.
             let mut best: Option<(usize, u64)> = None;
-            for k in 0..n {
-                let i = (offset + k) % n;
-                let cluster = &clusters[i];
+            for (i, cluster) in clusters.iter().enumerate() {
                 let available = cluster.available().unwrap_or(0);
                 if available == 0 {
                     continue;
