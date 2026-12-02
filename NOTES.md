@@ -198,3 +198,44 @@ Attempted (commit `5b69bbf`), measured, then REVERTED (commit `730404f`):
 Removing the `Arc<ClusterState>` clone + drop (2 refcount RMWs/iter) paid off on `/1` but barely moved `/16` — same lesson as Steps 2/5: single-thread wins do not translate to the contended 16-thread path. The `/16` floor is the `running` CAS (H11), which is load-bearing (INC-1 atomic check-then-act).
 
 **H15 (Semaphore vs CAS) — REFUTED.** Contention micro-bench, 8 threads: raw `AtomicU64` CAS loop 687 ns · 11.64 Melem/s vs `tokio::sync::Semaphore` try_acquire+drop 1.75 µs · 4.58 Melem/s (~2.5× slower). A tokio `Semaphore` hits the same shared atomic and adds `Permit` alloc + waitlist bookkeeping on top. No primitive dodges counter contention.
+
+## Part 4: Scaling to 6 pods
+
+**What the cap actually is.** `max_running = 40` is a proxy for "keep the cluster in its efficient regime", not a hard invariant. The real objective is QoS: keep concurrency below the point where latency degrades. Across pods the guarded quantity is the *sum* Σ rᵢ ≤ 40 (per-pod enforcement gives ≤ 240). The counter is ephemeral — queries die with their pod — so durability is not required.
+
+**Design: static budget partition + slow rebalancer.** Split the 40-slot budget into per-pod quotas qᵢ with Σ qᵢ = 40 (e.g. 7,7,7,7,6,6), enforced by the existing local `try_increment`/`max_running` path via `set_max_running`. The hot path is unchanged: a ~73 ns lock-free CAS, no cross-pod coordination, no network round-trip. A control-plane rebalancer (off the hot path) adjusts qᵢ on pod join/leave or persistent skew, one `set_max_running` per rebalance.
+
+**Hot-path cost:** zero added — the invariant Σ rᵢ ≤ Σ qᵢ = 40 holds locally, so no coordination is needed per query.
+
+**Failure modes.**
+- *Pod dies holding slots:* nothing leaks — its in-flight queries die with it, and the next rebalance cycle redistributes its share; no lease/TTL needed.
+- *Network partition:* the cap holds for free (Σ rᵢ ≤ Σ qᵢ = 40 is a local invariant); only the rebalancer stalls, so skew is not corrected until the partition heals.
+
+**Deliberately not built:** a centralized counter (Redis/etcd — ~1000× hot-path cost and couples gateway availability to the store), consensus on the hot path, durable admission state (the counter is ephemeral), and exact global fairness (utilization under skew is bounded, not eliminated).
+
+**Trade-off.** Exact Σ qᵢ = 40 matches the README ("at most"). If the cluster degrades gracefully past 40 (soft knee), a statistical slack Σ qᵢ = 40·s recovers skew utilization at the price of occasional over-admission — a product decision driven by the cluster's latency curve, not a distributed-systems one.
+
+## Bonus (INC-5, INC-6)
+
+- **INC-5 reconcile drift:** `reconcile` applied the engine count as a blind overwrite, clobbering concurrent acquire/release. Fixed by applying the *drift* as an atomic delta via `running.fetch_update`, so concurrent CAS increments/decrements compose with the correction. Deterministic test via a `#[doc(hidden)] pub async fn reconcile_with_hook` seam — the window between `fetch().await` resolving and the store has no await point, so a barrier alone cannot force the interleaving without probabilistic timing.
+- **INC-6 reload reset:** `reload` rebuilt fresh `ClusterState`, resetting `running` and letting in-flight permits decrement a detached counter. Fixed by reusing the existing `Arc<ClusterState>` for clusters present in both configs (only `max_running` updated); fresh state only for new clusters. `try_acquire` stays lock-free.
+
+## Dependencies (README line 27)
+
+- `thiserror` — per-function error enums (checked-arithmetic overflow/underflow, unknown group/cluster) with `#[derive(Error)]`; keeps the public API stable by bridging private `Result` types to the unchanged public signatures.
+- `arc-swap` — replaces the group-map `RwLock` with a lock-free read (copy-on-write swap on `reload`). The group map is read on every acquire/release; `RwLock` read was a contended shared RMW. `arc-swap::load()` is a single relaxed atomic load with no reader-count bounce.
+
+## Reviewer guide (how to navigate)
+
+- `src/lib.rs` — the whole implementation: `AdmissionControl` trait (compile-time API contract), per-function `thiserror` enums, `ClusterState`/`Group`/`ClusterPool`, `try_acquire`/`try_acquire_now` (lock-free least-loaded), `acquire_timeout`/`queued` (Part 3), `reload`/`reconcile` (bonus), and a `#[cfg(feature = "bench")] pub mod bench` seam.
+- `tests/` — `incidents.rs` (4 root-cause reproductions), `incidents_controls.rs` (negative controls), `behavior.rs` (selection + metric invariants), `optional.rs` (API coverage), `bonus.rs` (deterministic INC-5/INC-6), plus the original `smoke.rs`/`waiting.rs`.
+- `benches/` — `admission.rs` (Part 2 throughput), `bottlenecks.rs` + `internals.rs` (hypothesis micro-benches H1–H15, behind feature `bench`).
+- `NOTES.md` — this file: root causes, bench log with every successful and unsuccessful optimization step, and the Part 4 design.
+
+## HUMAN NOTE
+
+This exercise was completed by an AI harness (Porfiry Petrovich — an opencode orchestrator with tiered subagents) under human direction, not by a solo engineer. The harness's workflow: form a hypothesis, write a test that confirms/refutes it, run it, measure, and record *both* wins and refutations.
+
+- **Cost:** $5.68 for ~93,604,689 tokens across the session (cheap tier). Estimated on Claude Opus 5.5 ($4/M input, $20/M output): ≈ $599 at an ~85/15 input/output split (range $374–$1,872 by split). No human hand-wrote the code beyond steering.
+- **History:** this branch (`main`) was restructured *post factum* into a few clean, reviewable commits containing only the final results. The full, noisy per-step history — every hypothesis, benchmark, and reverted experiment — is preserved on the `dev` branch.
+- **Bonus (reconcile/reload) was done autonomously** by the harness without human intervention, for demonstration; it is documented above and tested in `tests/bonus.rs`.
