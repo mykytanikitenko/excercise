@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::time::Duration;
 
 use thiserror::Error;
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
@@ -177,6 +178,33 @@ impl ClusterState {
     }
 }
 
+/// A named group of clusters plus the machinery that lets `acquire_timeout`
+/// waiters park until a slot frees up.
+struct Group {
+    clusters: Vec<Arc<ClusterState>>,
+    waiters: AtomicU64,
+    notify: Notify,
+}
+
+/// RAII guard that registers a waiter on entry and deregisters it on drop, so a
+/// cancelled `acquire_timeout` future still leaves the queue.
+struct WaiterGuard {
+    group: Arc<Group>,
+}
+
+impl WaiterGuard {
+    fn new(group: Arc<Group>) -> Self {
+        group.waiters.fetch_add(1, Ordering::Relaxed);
+        Self { group }
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.group.waiters.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
     name: String,
@@ -184,7 +212,7 @@ struct Candidate {
 }
 
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, Vec<Arc<ClusterState>>>>,
+    groups: RwLock<HashMap<String, Arc<Group>>>,
     admissions: Mutex<HashMap<String, u64>>,
 }
 
@@ -196,11 +224,11 @@ impl ClusterPool {
         })
     }
 
-    fn read_groups(&self) -> RwLockReadGuard<'_, HashMap<String, Vec<Arc<ClusterState>>>> {
+    fn read_groups(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<Group>>> {
         self.groups.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn write_groups(&self) -> RwLockWriteGuard<'_, HashMap<String, Vec<Arc<ClusterState>>>> {
+    fn write_groups(&self) -> RwLockWriteGuard<'_, HashMap<String, Arc<Group>>> {
         self.groups.write().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -211,8 +239,12 @@ impl ClusterPool {
     fn clusters(&self, group: &str) -> Result<Vec<Arc<ClusterState>>, ClustersError> {
         self.read_groups()
             .get(group)
-            .cloned()
+            .map(|g| g.clusters.clone())
             .ok_or_else(|| ClustersError::UnknownGroup(group.to_string()))
+    }
+
+    fn group_arc(&self, group: &str) -> Option<Arc<Group>> {
+        self.read_groups().get(group).cloned()
     }
 
     fn find(&self, group: &str, cluster: &str) -> Result<Arc<ClusterState>, FindError> {
@@ -264,6 +296,10 @@ impl ClusterPool {
         // legitimate no-op: the slot is already gone.
         if let Ok(state) = self.find(group, cluster) {
             state.decrement()?;
+            // A slot just freed in this group: wake one parked waiter, if any.
+            if let Some(g) = self.group_arc(group) {
+                g.notify.notify_one();
+            }
         }
         Ok(())
     }
@@ -290,6 +326,12 @@ impl ClusterPool {
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
+        self.try_acquire_now(group)?.ok_or(AcquireError::Busy)
+    }
+
+    /// Admit one query immediately, or return `Ok(None)` when every cluster is at
+    /// capacity. Shared by `try_acquire` (fails fast) and `acquire_timeout` (loops).
+    fn try_acquire_now(self: &Arc<Self>, group: &str) -> Result<Option<Permit>, AcquireError> {
         let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
 
         // Least-loaded candidates first.
@@ -308,19 +350,19 @@ impl ClusterPool {
                 Ok(()) => {
                     self.record_admission(group, &candidate.name)
                         .unwrap_or_else(|e| panic!("{e}"));
-                    return Ok(Permit {
+                    return Ok(Some(Permit {
                         pool: Arc::clone(self),
                         group: group.to_string(),
                         cluster: candidate.name.clone(),
                         released: false,
-                    });
+                    }));
                 }
                 Err(IncrementError::AtCapacity) => continue,
                 Err(IncrementError::Overflow) => panic!("running count overflow on increment"),
             }
         }
 
-        Err(AcquireError::Busy)
+        Ok(None)
     }
 
     /// Part 3: like `try_acquire`, but wait up to `wait` for a slot to free up.
@@ -329,8 +371,40 @@ impl ClusterPool {
         group: &str,
         wait: Duration,
     ) -> Result<Permit, AcquireError> {
-        let _ = (group, wait);
-        todo!("Part 3")
+        let deadline = tokio::time::Instant::now() + wait;
+
+        loop {
+            // Admit immediately if a slot is free.
+            if let Some(permit) = self.try_acquire_now(group)? {
+                return Ok(permit);
+            }
+
+            // Register as a waiter, then re-check before parking: a slot may have
+            // freed between the failed attempt above and registration. The guard
+            // deregisters on drop, so cancellation leaves the queue clean.
+            let group_arc = self.group_arc(group).ok_or(AcquireError::UnknownGroup)?;
+            let _guard = WaiterGuard::new(group_arc.clone());
+
+            if let Some(permit) = self.try_acquire_now(group)? {
+                return Ok(permit);
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(AcquireError::Timeout);
+            }
+            let remaining = deadline - now;
+
+            tokio::select! {
+                _ = group_arc.notify.notified() => {
+                    // Woken by a release; loop to retry acquisition.
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(AcquireError::Timeout);
+                }
+            }
+            // `_guard` drops here, deregistering before the next attempt.
+        }
     }
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
@@ -340,8 +414,10 @@ impl ClusterPool {
 
     /// Number of callers currently waiting inside `acquire_timeout` for `group`.
     pub fn queued(&self, group: &str) -> u64 {
-        let _ = group;
-        todo!("Part 3")
+        self.read_groups()
+            .get(group)
+            .map(|g| g.waiters.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
@@ -375,13 +451,23 @@ impl ClusterPool {
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, Vec<Arc<ClusterState>>> {
+fn build_groups(config: &PoolConfig) -> HashMap<String, Arc<Group>> {
     config
         .groups
         .iter()
         .map(|(group, clusters)| {
-            let states = clusters.iter().map(|c| Arc::new(ClusterState::new(c))).collect();
-            (group.clone(), states)
+            let states: Vec<Arc<ClusterState>> = clusters
+                .iter()
+                .map(|c| Arc::new(ClusterState::new(c)))
+                .collect();
+            (
+                group.clone(),
+                Arc::new(Group {
+                    clusters: states,
+                    waiters: AtomicU64::new(0),
+                    notify: Notify::new(),
+                }),
+            )
         })
         .collect()
 }
