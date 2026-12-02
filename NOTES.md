@@ -184,3 +184,17 @@ Attempted (commit `5b69bbf`), measured, then REVERTED (commit `730404f`):
 
 - **H14 — drop `Arc<ClusterState>` via index-based `Permit`.** Replace `Group.clusters: Vec<Arc<ClusterState>>` with `Vec<ClusterState>` and `Permit { group: Arc<Group>, index: usize }`. `release` becomes `group.clusters[index].decrement()`. Removes the per-acquire `Arc::clone(&clusters[i])` plus per-release `Arc` drop (2 refcount RMWs/iter under the herd) and improves cache locality (contiguous states vs scattered heap allocs). `Arc<Group>` stays — the `Permit` must survive `reload` and reach the group's `Notify`. Expected: small `/16` gain, `/1` ~flat. **Unvalidated.**
 - **H15 — replace `running` CAS with a tokio primitive (`Semaphore`).** Hypothesis: `Semaphore::try_acquire` is cheaper than our `compare_exchange_weak` loop. Prior: tokio's `Semaphore` `try_acquire` is itself a `compare_exchange`/atomic-RMW loop on a shared permit counter, so contention is unchanged; it only adds `set_max_running`-lowering (unsafe `forget_permits`) and `reconcile` complications. To be validated by a contention micro-bench (raw CAS vs `Semaphore`). **Unvalidated.**
+
+## Step 8 results (H14 confirmed; H15 refuted)
+
+**H14 (index-based Permit) — CONFIRMED, marginal on multi-thread.** `Vec<ClusterState>` + `Permit { group: Arc<Group>, index: usize }` (commit `a5da852`):
+
+| bench | before  | after    | throughput |
+| --- | --- | --- | --- |
+| `/1`  | 80.4 ns | 73.2 ns  | 12.44 → 13.66 Melem/s (+9.8%) |
+| `/4`  | 0.66 µs | 0.655 µs | 6.02 → 6.10 Melem/s (+1.4%) |
+| `/16` | 1.98 µs | 1.975 µs | 8.07 → 8.10 Melem/s (+0.4%) |
+
+Removing the `Arc<ClusterState>` clone + drop (2 refcount RMWs/iter) paid off on `/1` but barely moved `/16` — same lesson as Steps 2/5: single-thread wins do not translate to the contended 16-thread path. The `/16` floor is the `running` CAS (H11), which is load-bearing (INC-1 atomic check-then-act).
+
+**H15 (Semaphore vs CAS) — REFUTED.** Contention micro-bench, 8 threads: raw `AtomicU64` CAS loop 687 ns · 11.64 Melem/s vs `tokio::sync::Semaphore` try_acquire+drop 1.75 µs · 4.58 Melem/s (~2.5× slower). A tokio `Semaphore` hits the same shared atomic and adds `Permit` alloc + waitlist bookkeeping on top. No primitive dodges counter contention.
