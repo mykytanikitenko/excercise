@@ -59,19 +59,28 @@ fn lowering_capacity_above_running_is_harmless() {
     assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
 }
 
-/// INC-3 control — least-loaded routing is correct when nothing races.
+/// INC-3 control — serial least-loaded routing never returns `Busy` while a slot is free.
 ///
 /// Hypothesis: the `Busy`-with-free-capacity bug is the concurrency race plus
 /// `try_acquire` giving up after one candidate. If routing were broken even
-/// serially, this control fails.
+/// serially (e.g. `Busy` while a sibling has a free slot), this control fails.
 #[test]
-fn sequential_routing_uses_free_sibling() {
+fn sequential_routing_uses_distinct_clusters_without_busy() {
     let pool = pool(&[("a", 1), ("b", 1)]);
-    let _held = pool.try_acquire("g").unwrap();
-    assert_eq!(pool.running("g", "a"), Some(1));
 
+    // Two callers, two slots: both must be admitted, onto different clusters.
+    // We do NOT assume which cluster is picked first — least-loaded tie-breaking
+    // is arbitrary, but it must still spread across distinct clusters.
+    let first = pool.try_acquire("g").unwrap();
     let second = pool.try_acquire("g").unwrap();
-    assert_eq!(second.cluster(), "b", "a is full; a serial caller must route to b");
+    assert_ne!(
+        first.cluster(),
+        second.cluster(),
+        "serial callers against two free slots must land on distinct clusters"
+    );
+
+    // Now genuinely full: the next caller must get Busy (correct behavior).
+    assert_eq!(pool.try_acquire("g").err(), Some(AcquireError::Busy));
 }
 
 /// INC-4 control — an explicit `release` returns the slot.
