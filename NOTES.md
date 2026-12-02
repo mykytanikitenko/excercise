@@ -1,5 +1,40 @@
 # Notes
 
+## The exercise: problem, API, and constraints
+
+A Rust admission controller for a backend query service. Queries are admitted into one of several *clusters* inside a *group*; each cluster may run at most `max_running` queries concurrently, and the controller must never admit past that cap ("at most"). The caller supplies only a group name — the controller chooses the cluster, by the "roughly least-loaded" rule (admit to the cluster with the most free capacity; ties are unspecified).
+
+The public API is the `AdmissionControl` trait, fixed by the assignment and kept unchanged throughout ("keep the public API" rule — only the implementation changed):
+
+- `new(config: PoolConfig) -> Arc<Self>`
+- `try_acquire(&self, group) -> Result<Permit, AcquireError>` — admit now, or `Busy`
+- `acquire_timeout(&self, group, wait) -> Result<Permit, AcquireError>` — wait up to `wait` for a free slot (async)
+- `running(&self, group, cluster) -> Option<u64>` — in-flight count (`None` for an unknown group/cluster)
+- `queued(&self, group) -> u64` — waiters queued
+- `admissions(&self, group, cluster) -> u64` — cumulative admissions
+- `set_max_running(&self, group, cluster, max)` — resize a cluster's cap
+- `reload(&self, config)` — swap the pool configuration (bonus)
+- `reconcile(&self, group, cluster, fetch)` — reconcile a cluster's count against an external engine (bonus)
+
+`AcquireError` is `UnknownGroup | Busy | Timeout`. Dependency budget: the only non-std crates allowed are `thiserror` (typed error enums) and `arc-swap` (lock-free copy-on-write map reads).
+
+## Final design at a glance
+
+The controller is one top-level type plus two private containers and a permit handle, all lock-free on the hot path:
+
+- `ClusterPool { groups: ArcSwap<HashMap<String, Arc<Group>>> }` — the top-level map; reads go through `arc-swap` so a group lookup is a single lock-free pointer load (H7), and `reload` swaps it copy-on-write.
+- `Group { clusters: Vec<Arc<ClusterState>>, waiters: AtomicU64, notify: Notify }` — one group's clusters plus its waiter queue.
+- `ClusterState { name, max_running: AtomicU64, running: AtomicU64, admissions: AtomicU64 }` — one cluster's live state; every counter is an atomic so acquire/release are lock-free.
+- `Permit { group: Arc<Group>, index: usize, released: bool }` — a handle to an admitted slot; holds the group (so it survives `reload`) and the cluster *index* (so release is O(1), no name scan).
+
+**Acquire** (`try_acquire` → `try_acquire_now`): look up the group, then one in-place scan of `clusters` for the cluster with the greatest `available() = max_running − running`; reserve the slot with a CAS loop on `running` (the INC-1 atomic check-then-act), then bump `admissions` with one `fetch_add`. No free cluster → `Busy` (or `Ok(None)` internally for `acquire_timeout`); if the chosen cluster loses the CAS race it rescans instead of returning `Busy` (INC-3).
+
+**Release** (`Permit::drop`): `running` decrement (checked, so a double release can't underflow — INC-4's idempotent `Drop`), then `notify_one()`, skipped when `waiters == 0` (H9).
+
+**Wait** (`acquire_timeout`): loops `try_acquire_now` under a timeout; a RAII `WaiterGuard` bumps `waiters` on register and deregisters on drop so a cancelled future leaves the queue; the double-check plus `Notify`'s permit close the lost-wakeup window (Part 3).
+
+**Control-plane**: `reload` reuses the existing `Arc<ClusterState>` for clusters present in both configs (only `max_running` updates) so in-flight permits still decrement the live counter (INC-6); `reconcile` applies the fetched engine count as an atomic *delta* on `running` rather than a blind overwrite (INC-5).
+
 ## Approach (how we tackled each issue)
 
 - **Checked arithmetic.** Every arithmetic operation on the hot path uses
@@ -235,7 +270,7 @@ The multi-thread gap is contention on the shared `running` counter, not algorith
 - **INC-5 reconcile drift:** `reconcile` applied the engine count as a blind overwrite, clobbering concurrent acquire/release. Fixed by applying the *drift* as an atomic delta via `running.fetch_update`, so concurrent CAS increments/decrements compose with the correction. Deterministic test via a `#[doc(hidden)] pub async fn reconcile_with_hook` seam — the window between `fetch().await` resolving and the store has no await point, so a barrier alone cannot force the interleaving without probabilistic timing.
 - **INC-6 reload reset:** `reload` rebuilt fresh `ClusterState`, resetting `running` and letting in-flight permits decrement a detached counter. Fixed by reusing the existing `Arc<ClusterState>` for clusters present in both configs (only `max_running` updated); fresh state only for new clusters. `try_acquire` stays lock-free.
 
-## Dependencies (README line 27)
+## Dependencies (the allowed non-std crates)
 
 - `thiserror` — per-function error enums (checked-arithmetic overflow/underflow, unknown group/cluster) with `#[derive(Error)]`; keeps the public API stable by bridging private `Result` types to the unchanged public signatures.
 - `arc-swap` — replaces the group-map `RwLock` with a lock-free read (copy-on-write swap on `reload`). The group map is read on every acquire/release; `RwLock` read was a contended shared RMW. `arc-swap::load()` is a single relaxed atomic load with no reader-count bounce.
