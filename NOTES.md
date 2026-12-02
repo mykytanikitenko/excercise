@@ -179,3 +179,8 @@ Attempted (commit `5b69bbf`), measured, then REVERTED (commit `730404f`):
   (README says "least-loaded"; ties are unspecified). We reverted anyway because
   the change was a net regression, so the deterministic-first tie-break is
   preserved and no determinism was lost.
+
+## Further optimization hypotheses (Part 2, cont. 2)
+
+- **H14 — drop `Arc<ClusterState>` via index-based `Permit`.** Replace `Group.clusters: Vec<Arc<ClusterState>>` with `Vec<ClusterState>` and `Permit { group: Arc<Group>, index: usize }`. `release` becomes `group.clusters[index].decrement()`. Removes the per-acquire `Arc::clone(&clusters[i])` plus per-release `Arc` drop (2 refcount RMWs/iter under the herd) and improves cache locality (contiguous states vs scattered heap allocs). `Arc<Group>` stays — the `Permit` must survive `reload` and reach the group's `Notify`. Expected: small `/16` gain, `/1` ~flat. **Unvalidated.**
+- **H15 — replace `running` CAS with a tokio primitive (`Semaphore`).** Hypothesis: `Semaphore::try_acquire` is cheaper than our `compare_exchange_weak` loop. Prior: tokio's `Semaphore` `try_acquire` is itself a `compare_exchange`/atomic-RMW loop on a shared permit counter, so contention is unchanged; it only adds `set_max_running`-lowering (unsafe `forget_permits`) and `reconcile` complications. To be validated by a contention micro-bench (raw CAS vs `Semaphore`). **Unvalidated.**
