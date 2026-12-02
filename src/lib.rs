@@ -11,8 +11,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
 use std::time::Duration;
+
+use arc_swap::ArcSwap;
 
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -263,33 +265,26 @@ struct Candidate {
 }
 
 pub struct ClusterPool {
-    groups: RwLock<HashMap<String, Arc<Group>>>,
+    groups: ArcSwap<HashMap<String, Arc<Group>>>,
 }
 
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
-            groups: RwLock::new(build_groups(&config)),
+            groups: ArcSwap::from_pointee(build_groups(&config)),
         })
     }
 
-    fn read_groups(&self) -> RwLockReadGuard<'_, HashMap<String, Arc<Group>>> {
-        self.groups.read().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn write_groups(&self) -> RwLockWriteGuard<'_, HashMap<String, Arc<Group>>> {
-        self.groups.write().unwrap_or_else(|p| p.into_inner())
-    }
-
     fn clusters(&self, group: &str) -> Result<Vec<Arc<ClusterState>>, ClustersError> {
-        self.read_groups()
+        self.groups
+            .load()
             .get(group)
             .map(|g| g.clusters.clone())
             .ok_or_else(|| ClustersError::UnknownGroup(group.to_string()))
     }
 
     fn group_arc(&self, group: &str) -> Option<Arc<Group>> {
-        self.read_groups().get(group).cloned()
+        self.groups.load().get(group).cloned()
     }
 
     fn find(&self, group: &str, cluster: &str) -> Result<Arc<ClusterState>, FindError> {
@@ -338,13 +333,16 @@ impl ClusterPool {
     }
 
     fn release(&self, group: &str, cluster: &str) -> Result<(), DecrementError> {
-        // Releasing a permit for a cluster that was since removed (reload) is a
-        // legitimate no-op: the slot is already gone.
-        if let Some(g) = self.group_arc(group) {
+        // Releasing a permit for a cluster removed since (reload) is a legit no-op.
+        let guard = self.groups.load();
+        if let Some(g) = guard.get(group) {
             if let Some(state) = g.clusters.iter().find(|c| c.name == cluster) {
                 state.decrement()?;
-                // A slot just freed in this group: wake one parked waiter, if any.
-                g.notify.notify_one();
+                // Wake one parked waiter only if any are actually waiting: with no
+                // waiters, notify_one() still bumps the Notify atomic for nothing.
+                if g.waiters.load(Ordering::Relaxed) > 0 {
+                    g.notify.notify_one();
+                }
             }
         }
         Ok(())
@@ -376,7 +374,8 @@ impl ClusterPool {
     /// Admit one query immediately, or return `Ok(None)` when every cluster is at
     /// capacity. Shared by `try_acquire` (fails fast) and `acquire_timeout` (loops).
     fn try_acquire_now(self: &Arc<Self>, group: &str) -> Result<Option<Permit>, AcquireError> {
-        let g = self.group_arc(group).ok_or(AcquireError::UnknownGroup)?;
+        let guard = self.groups.load();
+        let g = guard.get(group).ok_or(AcquireError::UnknownGroup)?;
         let clusters = &g.clusters;
         let mut tried = vec![false; clusters.len()];
 
@@ -471,7 +470,8 @@ impl ClusterPool {
 
     /// Number of callers currently waiting inside `acquire_timeout` for `group`.
     pub fn queued(&self, group: &str) -> u64 {
-        self.read_groups()
+        self.groups
+            .load()
             .get(group)
             .map(|g| g.waiters.load(Ordering::Relaxed))
             .unwrap_or(0)
@@ -492,7 +492,7 @@ impl ClusterPool {
 
     /// Bonus: swap in a new config while queries are in flight.
     pub fn reload(&self, config: PoolConfig) {
-        *self.write_groups() = build_groups(&config);
+        self.groups.store(Arc::new(build_groups(&config)));
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
