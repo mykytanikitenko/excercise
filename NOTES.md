@@ -155,3 +155,27 @@ previous value, so overflow is still detected.
 
 - **CONFIRMED** — the admissions CAS retry loop was a real contention term. Removing it gained ~9% on `/16` and ~16% on `/1`.
 - `/16` is now 8.07 Melem/s = 2.41× starter (target 3× = 10.05 Melem/s). The remaining gap is the least-loaded scan (reads of `running`) plus the `try_increment` CAS reservation — both fundamental to exact least-loaded + a shared running counter.
+
+## Step 7 results (H11 sub: tie-break spread — REFUTED, reverted)
+
+Hypothesis: every concurrent acquirer scans clusters in the same fixed order and
+picks the FIRST at max `available()`, so on a tie all threads converge on one
+cluster and serialize on its `running` CAS. Spreading the tie-break per-thread
+(offset by hashed thread id) was expected to distribute the herd.
+
+Attempted (commit `5b69bbf`), measured, then REVERTED (commit `730404f`):
+
+| bench | before                | with spread           | Δ |
+| --- | --- | --- | --- |
+| `/1`  | 80.4 ns · 12.44 Melem/s | 95.3 ns · 10.49 Melem/s | −17% throughput |
+| `/4`  | 0.66 µs · 6.02 Melem/s  | 0.74 µs · 5.39 Melem/s  | −13% |
+| `/16` | 1.98 µs · 8.07 Melem/s  | 2.55 µs · 6.26 Melem/s  | −22% |
+
+- **REFUTED.** Per-call overhead (thread-local read + modulo + bounds-checked
+  index) cost more than the herd spread saved — even `/1` regressed 17%, which
+  contention-spreading cannot explain. The herd on `running` CAS is cheaper than
+  a per-call index rotation.
+- **Determinism note:** the exact tie-break was never an original requirement
+  (README says "least-loaded"; ties are unspecified). We reverted anyway because
+  the change was a net regression, so the deterministic-first tie-break is
+  preserved and no determinism was lost.
