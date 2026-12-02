@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+bench = []
+
 [dependencies]
 thiserror = "2.0.21"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
@@ -15,3 +18,12 @@ criterion = "0.5"
 [[bench]]
 name = "admission"
 harness = false
+
+[[bench]]
+name = "bottlenecks"
+harness = false
+
+[[bench]]
+name = "internals"
+harness = false
+required-features = ["bench"]

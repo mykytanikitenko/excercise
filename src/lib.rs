@@ -268,14 +268,11 @@ impl ClusterPool {
         Ok(())
     }
 
-    /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
-    pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
-
-        // Least-loaded candidates first. A cluster whose running count exceeds its
-        // (possibly just lowered) max_running has zero free slots: `available()`
-        // reports that as an `Underflow` error, handled here rather than panicked.
-        let mut candidates: Vec<Candidate> = clusters
+    /// Snapshot each cluster's free capacity. A cluster whose running count exceeds
+    /// its (possibly just lowered) max_running has zero free slots: `available()`
+    /// reports that as an `Underflow` error, handled here rather than panicked.
+    fn build_candidates(&self, clusters: &[Arc<ClusterState>]) -> Vec<Candidate> {
+        clusters
             .iter()
             .map(|c| {
                 let available = match c.available() {
@@ -288,8 +285,15 @@ impl ClusterPool {
                 }
             })
             .filter(|c| c.available > 0)
-            .collect();
+            .collect()
+    }
 
+    /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
+    pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
+        let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
+
+        // Least-loaded candidates first.
+        let mut candidates = self.build_candidates(&clusters);
         candidates.sort_by_key(|c| std::cmp::Reverse(c.available));
 
         // Try each candidate in turn. A candidate can fill up between the snapshot
@@ -418,5 +422,72 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.release_inner();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bench-only internals. Exposed so `benches/` can micro-benchmark each hot-path
+// operation in isolation and validate the Part 2 bottleneck hypotheses. Absent
+// unless the `bench` feature is enabled; the public API and behavior are
+// unchanged otherwise.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "bench")]
+pub mod bench {
+    use super::{ClusterConfig, ClusterState};
+    use std::sync::Arc;
+
+    /// Wrapper around a private `ClusterState`, for direct atomic/CAS micro-benches.
+    pub struct BenchClusterState(Arc<ClusterState>);
+
+    /// H6 — construct one cluster state for the atomic/CAS benches.
+    pub fn state(name: &str, max_running: u64) -> BenchClusterState {
+        BenchClusterState(Arc::new(ClusterState::new(&ClusterConfig::new(
+            name, max_running,
+        ))))
+    }
+
+    impl BenchClusterState {
+        /// H6 — `available()`: two relaxed loads + `checked_sub`.
+        pub fn available(&self) -> u64 {
+            self.0.available().unwrap_or(0)
+        }
+
+        /// H6 — `try_increment()`: CAS loop reserving one slot.
+        pub fn try_increment(&self) -> bool {
+            self.0.try_increment().is_ok()
+        }
+
+        /// H6 — `decrement()`: CAS loop releasing one slot.
+        pub fn decrement(&self) -> bool {
+            self.0.decrement().is_ok()
+        }
+    }
+}
+
+#[cfg(feature = "bench")]
+impl ClusterPool {
+    /// H1 — global `admissions` mutex + `format!` + HashMap entry, once.
+    pub fn bench_record_admission(&self, group: &str, cluster: &str) {
+        self.record_admission(group, cluster)
+            .expect("bench admission record");
+    }
+
+    /// H2 — `clusters()`: RwLock read + HashMap get + `Vec<Arc>` clone.
+    pub fn bench_clusters_len(&self, group: &str) -> usize {
+        self.clusters(group).map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// H3+H4 — build + sort the least-loaded candidate list.
+    pub fn bench_build_and_sort_candidates_len(&self, group: &str) -> usize {
+        let clusters = self.clusters(group).expect("bench clusters");
+        let mut candidates = self.build_candidates(&clusters);
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.available));
+        candidates.len()
+    }
+
+    /// H5 — release path's locate step: `find` = RwLock read + clone + linear scan.
+    pub fn bench_find_running(&self, group: &str, cluster: &str) -> u64 {
+        self.find(group, cluster).map(|s| s.running()).unwrap_or(0)
     }
 }
