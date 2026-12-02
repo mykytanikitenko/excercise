@@ -248,9 +248,9 @@ impl Drop for WaiterGuard {
     }
 }
 
+#[cfg(feature = "bench")]
 #[derive(Debug, Clone)]
 struct Candidate {
-    name: String,
     available: u64,
 }
 
@@ -350,6 +350,7 @@ impl ClusterPool {
     /// Snapshot each cluster's free capacity. A cluster whose running count exceeds
     /// its (possibly just lowered) max_running has zero free slots: `available()`
     /// reports that as an `Underflow` error, handled here rather than panicked.
+    #[cfg(feature = "bench")]
     fn build_candidates(&self, clusters: &[Arc<ClusterState>]) -> Vec<Candidate> {
         clusters
             .iter()
@@ -358,10 +359,7 @@ impl ClusterPool {
                     Ok(a) => a,
                     Err(AvailableError::Underflow { .. }) => 0,
                 };
-                Candidate {
-                    name: c.name.clone(),
-                    available,
-                }
+                Candidate { available }
             })
             .filter(|c| c.available > 0)
             .collect()
@@ -376,36 +374,48 @@ impl ClusterPool {
     /// capacity. Shared by `try_acquire` (fails fast) and `acquire_timeout` (loops).
     fn try_acquire_now(self: &Arc<Self>, group: &str) -> Result<Option<Permit>, AcquireError> {
         let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
+        let mut tried = vec![false; clusters.len()];
 
-        // Least-loaded candidates first.
-        let mut candidates = self.build_candidates(&clusters);
-        candidates.sort_by_key(|c| std::cmp::Reverse(c.available));
+        loop {
+            // Least-loaded selection: on each pass pick the untried cluster with the
+            // most free slots. A cluster whose running count exceeds its (possibly just
+            // lowered) max_running reads as 0 free slots via `unwrap_or(0)` (the INC-2
+            // behavior). No candidate allocation, no sort, no name clone until a winner
+            // is chosen.
+            let mut best: Option<(usize, u64)> = None;
+            for (i, cluster) in clusters.iter().enumerate() {
+                if tried[i] {
+                    continue;
+                }
+                let available = cluster.available().unwrap_or(0);
+                if best.map_or(true, |(_, best_avail)| available > best_avail) {
+                    best = Some((i, available));
+                }
+            }
 
-        // Try each candidate in turn. A candidate can fill up between the snapshot
-        // and the increment (another caller won the race); fall through to the next
-        // rather than returning Busy while a sibling still has a free slot.
-        for candidate in &candidates {
-            let state = clusters
-                .iter()
-                .find(|c| c.name == candidate.name)
-                .expect("candidate name came from clusters");
-            match state.try_increment() {
+            let Some((i, _)) = best else {
+                // Every cluster is exhausted.
+                return Ok(None);
+            };
+
+            // A cluster can fill up between the scan and the increment (another caller
+            // won the race); mark it tried and rescan rather than returning Busy while a
+            // sibling still has a free slot.
+            match clusters[i].try_increment() {
                 Ok(()) => {
-                    self.record_admission(group, &candidate.name)
+                    self.record_admission(group, &clusters[i].name)
                         .unwrap_or_else(|e| panic!("{e}"));
                     return Ok(Some(Permit {
                         pool: Arc::clone(self),
                         group: group.to_string(),
-                        cluster: candidate.name.clone(),
+                        cluster: clusters[i].name.clone(),
                         released: false,
                     }));
                 }
-                Err(IncrementError::AtCapacity) => continue,
+                Err(IncrementError::AtCapacity) => tried[i] = true,
                 Err(IncrementError::Overflow) => panic!("running count overflow on increment"),
             }
         }
-
-        Ok(None)
     }
 
     /// Part 3: like `try_acquire`, but wait up to `wait` for a slot to free up.
