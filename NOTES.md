@@ -35,11 +35,11 @@ Machine (CPU and core count): 11th Gen Intel(R) Core(TM) i9-11950H @ 2.60GHz, 16
 
 | Bench | Before | After |
 |-------|--------|-------|
-| acquire_release/1  | 779 ns · 1.28 Melem/s | 73 ns · 13.7 Melem/s |
-| acquire_release/4  | 1.44 µs · 2.77 Melem/s | 0.66 µs · 6.1 Melem/s |
-| acquire_release/16 | 4.78 µs · 3.35 Melem/s | 1.98 µs · 8.1 Melem/s |
+| acquire_release/1  | 779 ns · 1.28 Melem/s | 81 ns · 12.3 Melem/s |
+| acquire_release/4  | 1.44 µs · 2.77 Melem/s | 0.68 µs · 5.9 Melem/s |
+| acquire_release/16 | 4.78 µs · 3.35 Melem/s | 2.11 µs · 7.6 Melem/s |
 
-> Note: the pre-optimization numbers (measured right after the incident fixes) regressed because the correctness fixes (CAS loop, checked arithmetic, `Drop`) cost throughput; the "After" column above is the final optimized result, which beats the starter across the board.
+> Note: the pre-optimization numbers (measured right after the incident fixes) regressed because the correctness fixes (CAS loop, checked arithmetic, `Drop`) cost throughput; the "After" column above is the final optimized result, which beats the starter across the board. The "After" figures are re-measured on the final post-bonus code: INC-6's reload fix restored `Vec<Arc<ClusterState>>` (undoing H14's contiguous `Vec<ClusterState>`), costing ~9% on `/1` and ~7% on `/16` versus the H14-only number recorded in Step 8 below.
 
 Changes, and why each one helps (or didn't):
 
@@ -70,7 +70,7 @@ Changes, and why each one helps (or didn't):
   `&ClusterState`. This removes the per-iteration clone + linear scan that the
   previous attempt exposed.
 
-Selection policy, and why:
+Selection policy, and why: exact least-loaded. Each acquire scans the group's clusters once, in definition order, and admits to the cluster with the greatest `available() = max_running - running`; a cluster whose `running` exceeds a just-lowered `max_running` reads as 0 free and is skipped (the INC-2 behavior). Ties keep the first such cluster, so routing is deterministic and reproducible. Why this policy: (1) it is the README's "roughly least-loaded" made exact — load spreads toward the emptiest cluster, keeping every cluster in its efficient regime; (2) selection is one in-place O(N) pass with no allocation, no sort, and no per-cluster name clone, which the H3/H4 measurement showed was the decisive single-thread win (694 → 414 ns); (3) the deterministic first-cluster tie-break is free and testable, whereas per-thread tie spreading (Step 7) measured as a net regression and was reverted. If the chosen cluster's `try_increment` loses the CAS race (a sibling took the slot first), we rescan rather than return `Busy`, so a free cluster is never skipped (INC-3).
 
 ## Part 3: Waiting for a slot
 
@@ -86,7 +86,12 @@ Result: `tests/waiting.rs` 6/6 green (immediate, unknown-group, release-wakeup, 
 
 ## Before shipping, I would still want
 
--
+- **Tie-break is deterministic-first, not round-robin.** README leaves ties unspecified, so this is compliant, but if strict rotation is ever required it is a deliberate change (Step 7's per-thread spread measured as a regression and was reverted).
+- **Probabilistic concurrency tests.** INC-1/INC-3 reproductions rely on barrier-synchronized contention; they reproduce the races but are not 100% deterministic. The bonus (INC-5/INC-6) tests close this with a `#[doc(hidden)] pub async fn reconcile_with_hook` seam.
+- **`reconcile_with_hook` is a public-surface addition.** It exists solely to make the reconcile window deterministically testable; it is `#[doc(hidden)]` but still part of the public API. Flagging for review.
+- **`/16` is 2.4× the starter, not the 3× target.** The residual is the shared `running` CAS reservation (H11), which is load-bearing for INC-1's atomic check-then-act. Closing the gap would require relaxing exact least-loaded or the shared counter.
+- **Post-bonus regression is accepted.** INC-6's reload fix restored `Vec<Arc<ClusterState>>` (for cross-reload state reuse), undoing H14's contiguous `Vec<ClusterState>`: `/1` 73 → 81 ns, `/16` 1.98 → 2.11 µs. Accepted as the price of correct `reload`; the index-based `Permit` still avoids per-acquire `Arc::clone` and per-release `Arc` drop.
+- **Part 4 is a design proposal, not implemented.** The 6-pod scaling is a static-budget-partition design with an off-path rebalancer; no code exists for it.
 
 ## Further optimization hypotheses (Part 2, cont.)
 
@@ -194,6 +199,8 @@ Attempted (commit `5b69bbf`), measured, then REVERTED (commit `730404f`):
 | `/16` | 1.98 µs | 1.975 µs | 8.07 → 8.10 Melem/s (+0.4%) |
 
 Removing the `Arc<ClusterState>` clone + drop (2 refcount RMWs/iter) paid off on `/1` but barely moved `/16` — same lesson as Steps 2/5: single-thread wins do not translate to the contended 16-thread path. The `/16` floor is the `running` CAS (H11), which is load-bearing (INC-1 atomic check-then-act).
+
+> Post-bonus: INC-6 reverted `Vec<ClusterState>` → `Vec<Arc<ClusterState>>`, so the final `/1` is 81 ns, not the 73 ns above — see the Part 2 table and the Bonus section.
 
 **H15 (Semaphore vs CAS) — REFUTED.** Contention micro-bench, 8 threads: raw `AtomicU64` CAS loop 687 ns · 11.64 Melem/s vs `tokio::sync::Semaphore` try_acquire+drop 1.75 µs · 4.58 Melem/s (~2.5× slower). A tokio `Semaphore` hits the same shared atomic and adds `Permit` alloc + waitlist bookkeeping on top. No primitive dodges counter contention.
 
