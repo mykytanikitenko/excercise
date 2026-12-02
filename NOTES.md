@@ -89,3 +89,17 @@ Result: `tests/waiting.rs` 6/6 green (immediate, unknown-group, release-wakeup, 
 ## Before shipping, I would still want
 
 -
+
+## Further optimization hypotheses (Part 2, cont.)
+
+Baseline after borrow-in-place (Step 3): `/1` 161 ns · 6.19 Melem/s, `/4` 1.57 µs · 2.55 Melem/s, `/16` 5.22 µs · 3.06 Melem/s. Single-thread is fast (~4.8× the starter) but `/16` scales negatively → contention. Target: 3× starter `/16` ≈ 10.05 Melem/s.
+
+- **H7 — `std::sync::RwLock` read is a shared RMW.** `group_arc()` takes a `RwLock` read on every acquire AND release; all 16 threads bump one reader-count atomic (cache-line bouncing). Fix: `arc_swap::ArcSwap` for the groups map — `load()` is a lock-free pointer read. *Status: to test.*
+
+- **H8 — `Arc<Group>` clone per lookup.** `group_arc()` clones the `Arc<Group>` (a `fetch_add` on the shared group's refcount) on the hot path. Fix: hot paths borrow `&Group` from the `load()` guard; clone only in the cold `acquire_timeout` path (the `WaiterGuard` needs an owned `Arc`). *Status: to test.*
+
+- **H9 — `notify_one()` with zero waiters is a wasted RMW.** `release()` calls `notify_one()` unconditionally; with no parked waiters it still bumps the `Notify` atomic. Fix: `if waiters.load(Relaxed) > 0 { notify_one() }` (safe: the waiter re-checks for a free slot AFTER registering). *Status: to test.*
+
+- **H10 — per-acquire `vec![false; N]` heap allocation.** `try_acquire_now` allocates the `tried` buffer every call, even when the first scan admits immediately. Fix: stack array / bitmask, or defer allocation until the first `AtCapacity` fall-through. *Status: to test (minor).*
+
+- **H11 — selection scan reads `available()` × N clusters.** Read-only `Relaxed` loads; no RMW, but touches shared cache lines. Predicted negligible next to H7–H9. *Status: to test.*
