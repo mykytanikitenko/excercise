@@ -16,7 +16,7 @@ fn pool() -> Arc<ClusterPool> {
     ))
 }
 
-/// H1 — global admissions mutex + `format!` + HashMap entry.
+/// H1 — per-cluster atomic admissions increment (relaxed `fetch_update`).
 fn bench_h1_record_admission(c: &mut Criterion) {
     let pool = pool();
     c.bench_function("h1_record_admission", |b| {

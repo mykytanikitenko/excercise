@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -149,6 +149,8 @@ enum DecrementError {
 
 #[derive(Debug, Error)]
 enum AdmissionsError {
+    #[error(transparent)]
+    Find(#[from] FindError),
     #[error("admissions counter overflow")]
     Overflow,
 }
@@ -158,6 +160,13 @@ struct ClusterState {
     name: String,
     max_running: AtomicU64,
     running: AtomicU64,
+    /// Total queries ever admitted to this cluster (a Prometheus counter).
+    ///
+    /// Lives on the per-cluster state rather than a global pool map, so it
+    /// resets on `reload()` (which rebuilds fresh `ClusterState`s via
+    /// `build_groups`). That is more correct for Prometheus counter semantics,
+    /// where a counter is per-target and resets whenever the target restarts.
+    admissions: AtomicU64,
 }
 
 impl ClusterState {
@@ -166,6 +175,7 @@ impl ClusterState {
             name: config.name.clone(),
             max_running: AtomicU64::new(config.max_running),
             running: AtomicU64::new(0),
+            admissions: AtomicU64::new(0),
         }
     }
 
@@ -256,14 +266,12 @@ struct Candidate {
 
 pub struct ClusterPool {
     groups: RwLock<HashMap<String, Arc<Group>>>,
-    admissions: Mutex<HashMap<String, u64>>,
 }
 
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
             groups: RwLock::new(build_groups(&config)),
-            admissions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -273,10 +281,6 @@ impl ClusterPool {
 
     fn write_groups(&self) -> RwLockWriteGuard<'_, HashMap<String, Arc<Group>>> {
         self.groups.write().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn lock_admissions(&self) -> MutexGuard<'_, HashMap<String, u64>> {
-        self.admissions.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn clusters(&self, group: &str) -> Result<Vec<Arc<ClusterState>>, ClustersError> {
@@ -328,9 +332,11 @@ impl ClusterPool {
     }
 
     fn record_admission(&self, group: &str, cluster: &str) -> Result<(), AdmissionsError> {
-        let mut admissions = self.lock_admissions();
-        let count = admissions.entry(format!("{group}/{cluster}")).or_insert(0);
-        *count = count.checked_add(1).ok_or(AdmissionsError::Overflow)?;
+        let state = self.find(group, cluster)?;
+        state
+            .admissions
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
+            .map_err(|_| AdmissionsError::Overflow)?;
         Ok(())
     }
 
@@ -475,9 +481,8 @@ impl ClusterPool {
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
-        self.lock_admissions()
-            .get(&format!("{group}/{cluster}"))
-            .copied()
+        self.find(group, cluster)
+            .map(|s| s.admissions.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
@@ -652,7 +657,7 @@ pub mod bench {
 
 #[cfg(feature = "bench")]
 impl ClusterPool {
-    /// H1 — global `admissions` mutex + `format!` + HashMap entry, once.
+    /// H1 — per-cluster atomic admissions increment (relaxed `fetch_update`).
     pub fn bench_record_admission(&self, group: &str, cluster: &str) {
         self.record_admission(group, cluster)
             .expect("bench admission record");
