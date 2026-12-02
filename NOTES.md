@@ -139,3 +139,19 @@ After zero-alloc O(1) acquire/release (commit `2645e17`):
 - **H12/H13 PARTIAL — mostly refuted for multi-thread.** Removing the allocations helped `/1` but `/4` and `/16` are flat-to-slightly-slower. Lesson (same as Step 2's mutex removal): single-thread micro-costs do not predict 16-thread behavior. The multi-thread bottleneck is contention, not allocation.
 
 **H11 remains the open bottleneck** — `running` CAS contention in `try_increment`/`decrement` when many threads target the same least-loaded cluster.
+
+## Step 6 results (H11 sub: admissions fetch_add)
+
+Replaced the admissions `fetch_update(checked_add)` CAS loop with a single
+`fetch_add(1, Relaxed)` + `prev == u64::MAX` overflow check (commit `59489c5e`).
+`fetch_add` is one hardware RMW (no retry under contention) and returns the
+previous value, so overflow is still detected.
+
+| bench | before  | after   | throughput |
+| --- | --- | --- | --- |
+| `/1`  | 93.4 ns | 80.4 ns | 10.71 → 12.44 Melem/s |
+| `/4`  | 0.70 µs | 0.66 µs | 5.72 → 6.02 Melem/s |
+| `/16` | 2.17 µs | 1.98 µs | 7.38 → 8.07 Melem/s |
+
+- **CONFIRMED** — the admissions CAS retry loop was a real contention term. Removing it gained ~9% on `/16` and ~16% on `/1`.
+- `/16` is now 8.07 Melem/s = 2.41× starter (target 3× = 10.05 Melem/s). The remaining gap is the least-loaded scan (reads of `running`) plus the `try_increment` CAS reservation — both fundamental to exact least-loaded + a shared running counter.
