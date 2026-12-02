@@ -69,11 +69,11 @@ pub trait AdmissionControl: Sized {
     fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError>;
 
     /// Admit one query, waiting up to `wait` for a slot to free up.
-    async fn acquire_timeout(
+    fn acquire_timeout(
         self: &Arc<Self>,
         group: &str,
         wait: Duration,
-    ) -> Result<Permit, AcquireError>;
+    ) -> impl Future<Output = Result<Permit, AcquireError>>;
 
     /// Current running count for a cluster, or `None` if not in the config.
     fn running(&self, group: &str, cluster: &str) -> Option<u64>;
@@ -91,7 +91,7 @@ pub trait AdmissionControl: Sized {
     fn reload(&self, config: PoolConfig);
 
     /// Correct a cluster's running counter against the engine's own count.
-    async fn reconcile<F, Fut>(&self, group: &str, cluster: &str, fetch: F)
+    fn reconcile<F, Fut>(&self, group: &str, cluster: &str, fetch: F) -> impl Future<Output = ()>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = u64>;
