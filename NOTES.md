@@ -48,7 +48,7 @@ The controller is one top-level type plus two private containers and a permit ha
   signatures and handles errors at the boundary — `try_acquire` maps to
   `AcquireError`, `running` → `None` on a miss, `admissions` → `0`, and
   `set_max_running` / `reconcile` / `Permit::release` panic. Public API is stable
-  (README "keep the public API" rule); only the implementation changed.
+  (the "keep the public API" rule); only the implementation changed.
 
 - **Bench-hypothesis tests written before optimization.** Criterion benches that
   isolate the Part 2 bottleneck hypotheses H1–H6, so every future fix can be
@@ -107,7 +107,7 @@ Changes, and why each one helps (or didn't):
   `&ClusterState`. This removes the per-iteration clone + linear scan that the
   previous attempt exposed.
 
-Selection policy, and why: exact least-loaded. Each acquire scans the group's clusters once, in definition order, and admits to the cluster with the greatest `available() = max_running - running`; a cluster whose `running` exceeds a just-lowered `max_running` reads as 0 free and is skipped (the INC-2 behavior). Ties keep the first such cluster, so routing is deterministic and reproducible. Why this policy: (1) it is the README's "roughly least-loaded" made exact — load spreads toward the emptiest cluster, keeping every cluster in its efficient regime; (2) selection is one in-place O(N) pass with no allocation, no sort, and no per-cluster name clone, which the H3/H4 measurement showed was the decisive single-thread win (694 → 414 ns); (3) the deterministic first-cluster tie-break is free and testable, whereas per-thread tie spreading (Step 7) measured as a net regression and was reverted. If the chosen cluster's `try_increment` loses the CAS race (a sibling took the slot first), we rescan rather than return `Busy`, so a free cluster is never skipped (INC-3).
+Selection policy, and why: exact least-loaded. Each acquire scans the group's clusters once, in definition order, and admits to the cluster with the greatest `available() = max_running - running`; a cluster whose `running` exceeds a just-lowered `max_running` reads as 0 free and is skipped (the INC-2 behavior). Ties keep the first such cluster, so routing is deterministic and reproducible. Why this policy: (1) it is "roughly least-loaded" made exact — load spreads toward the emptiest cluster, keeping every cluster in its efficient regime; (2) selection is one in-place O(N) pass with no allocation, no sort, and no per-cluster name clone, which the H3/H4 measurement showed was the decisive single-thread win (694 → 414 ns); (3) the deterministic first-cluster tie-break is free and testable, whereas per-thread tie spreading (Step 7) measured as a net regression and was reverted. If the chosen cluster's `try_increment` loses the CAS race (a sibling took the slot first), we rescan rather than return `Busy`, so a free cluster is never skipped (INC-3).
 
 ## Part 3: Waiting for a slot
 
@@ -123,7 +123,7 @@ Result: `tests/waiting.rs` 6/6 green (immediate, unknown-group, release-wakeup, 
 
 ## Before shipping, I would still want
 
-- **Tie-break is deterministic-first, not round-robin.** README leaves ties unspecified, so this is compliant, but if strict rotation is ever required it is a deliberate change (Step 7's per-thread spread measured as a regression and was reverted).
+- **Tie-break is deterministic-first, not round-robin.** the spec leaves ties unspecified, so this is compliant, but if strict rotation is ever required it is a deliberate change (Step 7's per-thread spread measured as a regression and was reverted).
 - **Probabilistic concurrency tests.** INC-1/INC-3 reproductions rely on barrier-synchronized contention; they reproduce the races but are not 100% deterministic. The bonus (INC-5/INC-6) tests close this with a `#[doc(hidden)] pub async fn reconcile_with_hook` seam.
 - **`reconcile_with_hook` is a public-surface addition.** It exists solely to make the reconcile window deterministically testable; it is `#[doc(hidden)]` but still part of the public API. Flagging for review.
 - **`/16` is 2.4× the starter, not the 3× target.** The residual is the shared `running` CAS reservation (H11), which is load-bearing for INC-1's atomic check-then-act. Closing the gap would require relaxing exact least-loaded or the shared counter.
@@ -216,7 +216,7 @@ Attempted (commit `5b69bbf`), measured, then REVERTED (commit `730404f`):
   contention-spreading cannot explain. The herd on `running` CAS is cheaper than
   a per-call index rotation.
 - **Determinism note:** the exact tie-break was never an original requirement
-  (README says "least-loaded"; ties are unspecified). We reverted anyway because
+  (the spec says "least-loaded"; ties are unspecified). We reverted anyway because
   the change was a net regression, so the deterministic-first tie-break is
   preserved and no determinism was lost.
 
@@ -263,7 +263,7 @@ The multi-thread gap is contention on the shared `running` counter, not algorith
 
 **Deliberately not built:** a centralized counter (Redis/etcd — ~1000× hot-path cost and couples gateway availability to the store), consensus on the hot path, durable admission state (the counter is ephemeral), and exact global fairness (utilization under skew is bounded, not eliminated).
 
-**Trade-off.** Exact Σ qᵢ = 40 matches the README ("at most"). If the cluster degrades gracefully past 40 (soft knee), a statistical slack Σ qᵢ = 40·s recovers skew utilization at the price of occasional over-admission — a product decision driven by the cluster's latency curve, not a distributed-systems one.
+**Trade-off.** Exact Σ qᵢ = 40 matches the spec ("at most"). If the cluster degrades gracefully past 40 (soft knee), a statistical slack Σ qᵢ = 40·s recovers skew utilization at the price of occasional over-admission — a product decision driven by the cluster's latency curve, not a distributed-systems one.
 
 ## Bonus (INC-5, INC-6)
 
