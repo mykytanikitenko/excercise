@@ -11,8 +11,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
+
+use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterConfig {
@@ -51,6 +53,51 @@ pub enum AcquireError {
     Timeout,
 }
 
+// ---------------------------------------------------------------------------
+// Private error types.
+//
+// Public signatures are frozen (README: "keep the public API"), so these errors
+// cannot be part of the public surface. Every *fallible* private function gets
+// its own error enum; near-identical enums are intentional and cheap.
+// ---------------------------------------------------------------------------
+
+/// Error from `ClusterState::try_increment`.
+#[derive(Debug, Error)]
+enum IncrementError {
+    #[error("cluster is at capacity")]
+    AtCapacity,
+}
+
+/// Error from `ClusterPool::clusters`.
+#[derive(Debug, Error)]
+enum ClustersError {
+    #[error("unknown group `{0}`")]
+    UnknownGroup(String),
+}
+
+/// Error from `ClusterPool::find`.
+#[derive(Debug, Error)]
+enum FindError {
+    #[error(transparent)]
+    Clusters(#[from] ClustersError),
+    #[error("unknown cluster `{cluster}` in group `{group}`")]
+    UnknownCluster { group: String, cluster: String },
+}
+
+/// Error from `ClusterPool::set_max_running_inner`.
+#[derive(Debug, Error)]
+enum SetMaxRunningError {
+    #[error(transparent)]
+    Find(#[from] FindError),
+}
+
+/// Error from `ClusterPool::reconcile_inner`.
+#[derive(Debug, Error)]
+enum ReconcileError {
+    #[error(transparent)]
+    Find(#[from] FindError),
+}
+
 #[derive(Debug)]
 struct ClusterState {
     name: String,
@@ -79,13 +126,13 @@ impl ClusterState {
         self.max_running() - self.running()
     }
 
-    fn try_increment(&self) -> bool { // return normal error
+    fn try_increment(&self) -> Result<(), IncrementError> {
         let current = self.running.load(Ordering::Relaxed);
         if current >= self.max_running() {
-            return false;
+            return Err(IncrementError::AtCapacity);
         }
         self.running.store(current + 1, Ordering::Relaxed);
-        true
+        Ok(())
     }
 
     fn decrement(&self) {
@@ -121,19 +168,85 @@ impl ClusterPool {
         })
     }
 
-    fn clusters(&self, group: &str) -> Option<Vec<Arc<ClusterState>>> {
-        self.groups.read().unwrap().get(&group.to_string()).cloned()
+    // -- lock helpers.
+    //
+    // `RwLock::read`/`write` and `Mutex::lock` return `Result<Guard, PoisonError>`.
+    // Poison only means a thread panicked while holding the lock; the guard is
+    // still usable, so we recover it (`into_inner`) instead of panicking.
+
+    fn read_groups(&self) -> RwLockReadGuard<'_, HashMap<String, Vec<Arc<ClusterState>>>> {
+        self.groups.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn find(&self, group: &str, cluster: &str) -> Option<Arc<ClusterState>> {
+    fn write_groups(&self) -> RwLockWriteGuard<'_, HashMap<String, Vec<Arc<ClusterState>>>> {
+        self.groups.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_admissions(&self) -> MutexGuard<'_, HashMap<String, u64>> {
+        self.admissions.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    // -- private fallible helpers (one error enum each).
+
+    fn clusters(&self, group: &str) -> Result<Vec<Arc<ClusterState>>, ClustersError> {
+        self.read_groups()
+            .get(group)
+            .cloned()
+            .ok_or_else(|| ClustersError::UnknownGroup(group.to_string()))
+    }
+
+    fn find(&self, group: &str, cluster: &str) -> Result<Arc<ClusterState>, FindError> {
         self.clusters(group)?
             .into_iter()
             .find(|c| c.name == cluster)
+            .ok_or_else(|| FindError::UnknownCluster {
+                group: group.to_string(),
+                cluster: cluster.to_string(),
+            })
     }
+
+    fn set_max_running_inner(
+        &self,
+        group: &str,
+        cluster: &str,
+        max_running: u64,
+    ) -> Result<(), SetMaxRunningError> {
+        let state = self.find(group, cluster)?;
+        state.max_running.store(max_running, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn reconcile_inner<F, Fut>(
+        &self,
+        group: &str,
+        cluster: &str,
+        fetch: F,
+    ) -> Result<(), ReconcileError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = u64>,
+    {
+        // Fetch first, matching the original order (the engine count is fetched
+        // even when the cluster is unknown).
+        let target = fetch().await;
+        let state = self.find(group, cluster)?;
+        state.running.store(target, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn release(&self, group: &str, cluster: &str) {
+        // Releasing a permit for a cluster that was since removed (reload) is a
+        // legitimate no-op: the slot is already gone.
+        if let Ok(state) = self.find(group, cluster) {
+            state.decrement();
+        }
+    }
+
+    // -- public API (signatures frozen; thin wrappers over the helpers).
 
     /// Admit one query to the least-loaded cluster of `group`, or fail fast with `Busy`.
     pub fn try_acquire(self: &Arc<Self>, group: &str) -> Result<Permit, AcquireError> {
-        let clusters = self.clusters(group).ok_or(AcquireError::UnknownGroup)?;
+        let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
 
         let candidates: Vec<Candidate> = clusters
             .iter()
@@ -151,14 +264,10 @@ impl ClusterPool {
             .find(|c| c.name == name)
             .ok_or(AcquireError::Busy)?;
 
-        if !state.try_increment() {
-            return Err(AcquireError::Busy);
-        }
+        state.try_increment().map_err(|_| AcquireError::Busy)?;
 
         *self
-            .admissions
-            .lock() // handle error returned byu lock
-            .unwrap()
+            .lock_admissions()
             .entry(format!("{group}/{name}"))
             .or_insert(0) += 1;
 
@@ -179,15 +288,9 @@ impl ClusterPool {
         todo!("Part 3")
     }
 
-    fn release(&self, group: &str, cluster: &str) {
-        if let Some(state) = self.find(group, cluster) {
-            state.decrement();
-        }
-    }
-
     /// Current running count for a cluster, or `None` if it is not in the current config.
     pub fn running(&self, group: &str, cluster: &str) -> Option<u64> {
-        self.find(group, cluster).map(|c| c.running())
+        self.find(group, cluster).map(|c| c.running()).ok()
     }
 
     /// Number of callers currently waiting inside `acquire_timeout` for `group`.
@@ -198,9 +301,7 @@ impl ClusterPool {
 
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
-        self.admissions
-            .lock()
-            .unwrap()
+        self.lock_admissions()
             .get(&format!("{group}/{cluster}"))
             .copied()
             .unwrap_or(0)
@@ -208,9 +309,10 @@ impl ClusterPool {
 
     /// Admin API: change a cluster's capacity at runtime.
     pub fn set_max_running(&self, group: &str, cluster: &str, max_running: u64) {
-        if let Some(state) = self.find(group, cluster) {
-            state.max_running.store(max_running, Ordering::Relaxed);
-        }
+        // Fail loudly on a typo'd/stale name: a silent no-op here is how an
+        // operator believes they cut capacity when they did not (see INC-2).
+        self.set_max_running_inner(group, cluster, max_running)
+            .expect("set_max_running on unknown group/cluster");
     }
 
     /// Bonus: swap in a new config while queries are in flight.
@@ -218,7 +320,7 @@ impl ClusterPool {
     /// A cluster keeps its identity across reloads by (group, name). Clusters removed
     /// from the config take no new queries; clusters added to it take traffic at once.
     pub fn reload(&self, config: PoolConfig) {
-        *self.groups.write().unwrap() = build_groups(&config);
+        *self.write_groups() = build_groups(&config);
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -228,10 +330,9 @@ impl ClusterPool {
         F: FnOnce() -> Fut,
         Fut: Future<Output = u64>,
     {
-        let target = fetch().await;
-        if let Some(state) = self.find(group, cluster) {
-            state.running.store(target, Ordering::Relaxed);
-        }
+        self.reconcile_inner(group, cluster, fetch)
+            .await
+            .expect("reconcile on unknown group/cluster");
     }
 }
 
