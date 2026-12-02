@@ -41,7 +41,32 @@ Machine (CPU and core count): 11th Gen Intel(R) Core(TM) i9-11950H @ 2.60GHz, 16
 
 Changes, and why each one helps (or didn't):
 
--
+- **Inline single-pass least-loaded selection (H3/H4).** Replaced
+  `build_candidates` + `sort_by_key` + per-candidate `name` clones + a redundant
+  `find` re-lookup with one in-place scan for the max-`available` cluster,
+  falling through on `AtCapacity`. `acquire_release/1` 694 → 414 ns (−40%).
+  `build_candidates`/`Candidate` are now `#[cfg(feature = "bench")]` (dead in
+  production, kept only for the micro-bench).
+
+- **UNSUCCESSFUL — per-cluster atomic `admissions` before removing the
+  `clusters()` clone (regressed; do not repeat in isolation).** Hypothesis: the
+  global `admissions` mutex was the high-thread bottleneck. Dropped the mutex +
+  `format!` and moved the counter to a per-cluster `AtomicU64`. Result was a
+  REGRESSION: `/1` 414 → 474 ns (+14%), `/4` +14%, `/16` +16%. Why: the new
+  `record_admission` re-resolved the cluster through `find()` → `clusters()` (a
+  `RwLock` read + full `Vec<Arc<ClusterState>>` clone + linear scan), so every
+  acquire did that work twice. The mutex was never the contention — it was
+  uncontended in this bench; the real cost is the per-iteration `clusters()`
+  clone. Lesson: single-thread micro-bench cost (85 ns mutex) does not predict
+  16-thread behavior — measure at the real thread count before assuming a lock is
+  the bottleneck. (The atomic admissions itself is kept; it only needs the next
+  fix to be a win.)
+
+- **Borrow the group in place (H2/H5).** `try_acquire_now` and `release` use
+  `group_arc()` and borrow `&group.clusters` instead of cloning the
+  `Vec<Arc<ClusterState>>`; `record_admission` takes the already-resolved
+  `&ClusterState`. This removes the per-iteration clone + linear scan that the
+  previous attempt exposed.
 
 Selection policy, and why:
 
