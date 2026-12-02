@@ -79,22 +79,13 @@ impl ClusterState {
         self.max_running() - self.running()
     }
 
-    fn try_increment(&self) -> bool {
-        let mut current = self.running.load(Ordering::Relaxed);
-        loop {
-            if current >= self.max_running() {
-                return false;
-            }
-            match self.running.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
+    fn try_increment(&self) -> bool { // return normal error
+        let current = self.running.load(Ordering::Relaxed);
+        if current >= self.max_running() {
+            return false;
         }
+        self.running.store(current + 1, Ordering::Relaxed);
+        true
     }
 
     fn decrement(&self) {
