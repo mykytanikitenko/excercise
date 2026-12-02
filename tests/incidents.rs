@@ -63,7 +63,8 @@ fn a_single_slot_is_never_granted_twice_concurrently() {
         done.wait();
         let granted = handles
             .into_iter()
-            .filter(|h| h.join().unwrap().is_ok())
+            .map(|h| h.join().unwrap())
+            .filter(|r| r.is_ok())
             .count();
 
         assert_eq!(
@@ -189,7 +190,8 @@ fn busy_is_not_returned_while_free_capacity_exists() {
         done.wait();
         let granted = handles
             .into_iter()
-            .filter(|h| h.join().unwrap().is_ok())
+            .map(|h| h.join().unwrap())
+            .filter(|r| r.is_ok())
             .count();
 
         assert_eq!(
