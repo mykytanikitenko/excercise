@@ -280,14 +280,13 @@ impl ClusterPool {
         Ok(())
     }
 
-    fn release(&self, group: &str, cluster: &str) {
+    fn release(&self, group: &str, cluster: &str) -> Result<(), DecrementError> {
         // Releasing a permit for a cluster that was since removed (reload) is a
         // legitimate no-op: the slot is already gone.
         if let Ok(state) = self.find(group, cluster) {
-            // Underflow means the counter lost increments and is releasing below
-            // zero — an invariant violation, so fail loudly.
-            state.decrement().unwrap_or_else(|e| panic!("{e}"));
+            state.decrement()?;
         }
+        Ok(())
     }
 
     // -- public API (signatures frozen; thin wrappers over the helpers).
@@ -413,6 +412,11 @@ impl Permit {
 
     /// Give the slot back once the query has finished.
     pub fn release(self) {
-        self.pool.release(&self.group, &self.cluster);
+        // Underflow means the counter lost increments and is releasing below
+        // zero — an invariant violation the frozen `release` signature cannot
+        // carry, so fail loudly.
+        self.pool
+            .release(&self.group, &self.cluster)
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 }
