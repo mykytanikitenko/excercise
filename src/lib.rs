@@ -149,8 +149,6 @@ enum DecrementError {
 
 #[derive(Debug, Error)]
 enum AdmissionsError {
-    #[error(transparent)]
-    Find(#[from] FindError),
     #[error("admissions counter overflow")]
     Overflow,
 }
@@ -331,8 +329,7 @@ impl ClusterPool {
         Ok(())
     }
 
-    fn record_admission(&self, group: &str, cluster: &str) -> Result<(), AdmissionsError> {
-        let state = self.find(group, cluster)?;
+    fn record_admission(&self, state: &ClusterState) -> Result<(), AdmissionsError> {
         state
             .admissions
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
@@ -343,10 +340,10 @@ impl ClusterPool {
     fn release(&self, group: &str, cluster: &str) -> Result<(), DecrementError> {
         // Releasing a permit for a cluster that was since removed (reload) is a
         // legitimate no-op: the slot is already gone.
-        if let Ok(state) = self.find(group, cluster) {
-            state.decrement()?;
-            // A slot just freed in this group: wake one parked waiter, if any.
-            if let Some(g) = self.group_arc(group) {
+        if let Some(g) = self.group_arc(group) {
+            if let Some(state) = g.clusters.iter().find(|c| c.name == cluster) {
+                state.decrement()?;
+                // A slot just freed in this group: wake one parked waiter, if any.
                 g.notify.notify_one();
             }
         }
@@ -379,7 +376,8 @@ impl ClusterPool {
     /// Admit one query immediately, or return `Ok(None)` when every cluster is at
     /// capacity. Shared by `try_acquire` (fails fast) and `acquire_timeout` (loops).
     fn try_acquire_now(self: &Arc<Self>, group: &str) -> Result<Option<Permit>, AcquireError> {
-        let clusters = self.clusters(group).map_err(|_| AcquireError::UnknownGroup)?;
+        let g = self.group_arc(group).ok_or(AcquireError::UnknownGroup)?;
+        let clusters = &g.clusters;
         let mut tried = vec![false; clusters.len()];
 
         loop {
@@ -409,7 +407,7 @@ impl ClusterPool {
             // sibling still has a free slot.
             match clusters[i].try_increment() {
                 Ok(()) => {
-                    self.record_admission(group, &clusters[i].name)
+                    self.record_admission(&clusters[i])
                         .unwrap_or_else(|e| panic!("{e}"));
                     return Ok(Some(Permit {
                         pool: Arc::clone(self),
@@ -659,8 +657,11 @@ pub mod bench {
 impl ClusterPool {
     /// H1 — per-cluster atomic admissions increment (relaxed `fetch_update`).
     pub fn bench_record_admission(&self, group: &str, cluster: &str) {
-        self.record_admission(group, cluster)
-            .expect("bench admission record");
+        if let Some(g) = self.group_arc(group) {
+            if let Some(state) = g.clusters.iter().find(|c| c.name == cluster) {
+                self.record_admission(state).expect("bench admission record");
+            }
+        }
     }
 
     /// H2 — `clusters()`: RwLock read + HashMap get + `Vec<Arc>` clone.
