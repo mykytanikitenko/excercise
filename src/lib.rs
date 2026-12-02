@@ -79,7 +79,7 @@ impl ClusterState {
         self.max_running() - self.running()
     }
 
-    fn try_increment(&self) -> bool {
+    fn try_increment(&self) -> bool { // return normal error
         let current = self.running.load(Ordering::Relaxed);
         if current >= self.max_running() {
             return false;
@@ -157,7 +157,7 @@ impl ClusterPool {
 
         *self
             .admissions
-            .lock()
+            .lock() // handle error returned byu lock
             .unwrap()
             .entry(format!("{group}/{name}"))
             .or_insert(0) += 1;
