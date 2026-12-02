@@ -234,7 +234,7 @@ impl ClusterState {
 /// A named group of clusters plus the machinery that lets `acquire_timeout`
 /// waiters park until a slot frees up.
 struct Group {
-    clusters: Vec<Arc<ClusterState>>,
+    clusters: Vec<ClusterState>,
     waiters: AtomicU64,
     notify: Notify,
 }
@@ -275,26 +275,23 @@ impl ClusterPool {
         })
     }
 
-    fn clusters(&self, group: &str) -> Result<Vec<Arc<ClusterState>>, ClustersError> {
-        self.groups
-            .load()
-            .get(group)
-            .map(|g| g.clusters.clone())
-            .ok_or_else(|| ClustersError::UnknownGroup(group.to_string()))
-    }
-
     fn group_arc(&self, group: &str) -> Option<Arc<Group>> {
         self.groups.load().get(group).cloned()
     }
 
-    fn find(&self, group: &str, cluster: &str) -> Result<Arc<ClusterState>, FindError> {
-        self.clusters(group)?
-            .into_iter()
-            .find(|c| c.name == cluster)
+    fn find(&self, group: &str, cluster: &str) -> Result<(Arc<Group>, usize), FindError> {
+        let g = self
+            .group_arc(group)
+            .ok_or_else(|| ClustersError::UnknownGroup(group.to_string()))?;
+        let index = g
+            .clusters
+            .iter()
+            .position(|c| c.name == cluster)
             .ok_or_else(|| FindError::UnknownCluster {
                 group: group.to_string(),
                 cluster: cluster.to_string(),
-            })
+            })?;
+        Ok((g, index))
     }
 
     fn set_max_running_inner(
@@ -303,8 +300,8 @@ impl ClusterPool {
         cluster: &str,
         max_running: u64,
     ) -> Result<(), SetMaxRunningError> {
-        let state = self.find(group, cluster)?;
-        state.max_running.store(max_running, Ordering::Relaxed);
+        let (g, index) = self.find(group, cluster)?;
+        g.clusters[index].max_running.store(max_running, Ordering::Relaxed);
         Ok(())
     }
 
@@ -319,8 +316,8 @@ impl ClusterPool {
         Fut: Future<Output = u64>,
     {
         let target = fetch().await;
-        let state = self.find(group, cluster)?;
-        state.running.store(target, Ordering::Relaxed);
+        let (g, index) = self.find(group, cluster)?;
+        g.clusters[index].running.store(target, Ordering::Relaxed);
         Ok(())
     }
 
@@ -339,7 +336,7 @@ impl ClusterPool {
     /// its (possibly just lowered) max_running has zero free slots: `available()`
     /// reports that as an `Underflow` error, handled here rather than panicked.
     #[cfg(feature = "bench")]
-    fn build_candidates(&self, clusters: &[Arc<ClusterState>]) -> Vec<Candidate> {
+    fn build_candidates(&self, clusters: &[ClusterState]) -> Vec<Candidate> {
         clusters
             .iter()
             .map(|c| {
@@ -396,7 +393,7 @@ impl ClusterPool {
                         .unwrap_or_else(|e| panic!("{e}"));
                     return Ok(Some(Permit {
                         group: Arc::clone(g),
-                        state: Arc::clone(&clusters[i]),
+                        index: i,
                         released: false,
                     }));
                 }
@@ -450,7 +447,9 @@ impl ClusterPool {
 
     /// Current running count for a cluster, or `None` if it is not in the current config.
     pub fn running(&self, group: &str, cluster: &str) -> Option<u64> {
-        self.find(group, cluster).map(|c| c.running()).ok()
+        self.find(group, cluster)
+            .map(|(g, index)| g.clusters[index].running())
+            .ok()
     }
 
     /// Number of callers currently waiting inside `acquire_timeout` for `group`.
@@ -465,7 +464,7 @@ impl ClusterPool {
     /// Total queries ever admitted to a cluster (a metric scraped by Prometheus).
     pub fn admissions(&self, group: &str, cluster: &str) -> u64 {
         self.find(group, cluster)
-            .map(|s| s.admissions.load(Ordering::Relaxed))
+            .map(|(g, index)| g.clusters[index].admissions.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
@@ -543,9 +542,9 @@ fn build_groups(config: &PoolConfig) -> HashMap<String, Arc<Group>> {
         .groups
         .iter()
         .map(|(group, clusters)| {
-            let states: Vec<Arc<ClusterState>> = clusters
+            let states: Vec<ClusterState> = clusters
                 .iter()
-                .map(|c| Arc::new(ClusterState::new(c)))
+                .map(|c| ClusterState::new(c))
                 .collect();
             (
                 group.clone(),
@@ -562,13 +561,13 @@ fn build_groups(config: &PoolConfig) -> HashMap<String, Arc<Group>> {
 /// Proof of admission. The holder may run one query on `cluster()`.
 pub struct Permit {
     group: Arc<Group>,
-    state: Arc<ClusterState>,
+    index: usize,
     released: bool,
 }
 
 impl Permit {
     pub fn cluster(&self) -> &str {
-        &self.state.name
+        &self.group.clusters[self.index].name
     }
 
     /// Give the slot back once the query has finished.
@@ -585,7 +584,7 @@ impl Permit {
         self.released = true;
         // Underflow means the counter lost increments and is releasing below zero —
         // an invariant violation the frozen `release` signature cannot carry, so fail loudly.
-        self.state
+        self.group.clusters[self.index]
             .decrement()
             .unwrap_or_else(|e| panic!("{e}"));
         // Wake one parked waiter only if any are actually waiting: with no waiters,
@@ -655,19 +654,23 @@ impl ClusterPool {
 
     /// H2 — `clusters()`: RwLock read + HashMap get + `Vec<Arc>` clone.
     pub fn bench_clusters_len(&self, group: &str) -> usize {
-        self.clusters(group).map(|v| v.len()).unwrap_or(0)
+        self.group_arc(group).map(|g| g.clusters.len()).unwrap_or(0)
     }
 
     /// H3+H4 — build + sort the least-loaded candidate list.
     pub fn bench_build_and_sort_candidates_len(&self, group: &str) -> usize {
-        let clusters = self.clusters(group).expect("bench clusters");
-        let mut candidates = self.build_candidates(&clusters);
+        let Some(g) = self.group_arc(group) else {
+            return 0;
+        };
+        let mut candidates = self.build_candidates(&g.clusters);
         candidates.sort_by_key(|c| std::cmp::Reverse(c.available));
         candidates.len()
     }
 
     /// H5 — release path's locate step: `find` = RwLock read + clone + linear scan.
     pub fn bench_find_running(&self, group: &str, cluster: &str) -> u64 {
-        self.find(group, cluster).map(|s| s.running()).unwrap_or(0)
+        self.find(group, cluster)
+            .map(|(g, index)| g.clusters[index].running())
+            .unwrap_or(0)
     }
 }
