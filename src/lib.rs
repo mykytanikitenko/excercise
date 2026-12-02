@@ -66,6 +66,8 @@ pub enum AcquireError {
 enum IncrementError {
     #[error("cluster is at capacity")]
     AtCapacity,
+    #[error("running count overflow")]
+    Overflow,
 }
 
 /// Error from `ClusterPool::clusters`.
@@ -98,6 +100,27 @@ enum ReconcileError {
     Find(#[from] FindError),
 }
 
+/// Error from `ClusterState::available`.
+#[derive(Debug, Error)]
+enum AvailableError {
+    #[error("running ({running}) exceeds max_running ({max})")]
+    Underflow { running: u64, max: u64 },
+}
+
+/// Error from `ClusterState::decrement`.
+#[derive(Debug, Error)]
+enum DecrementError {
+    #[error("running count underflow: releasing below zero")]
+    Underflow,
+}
+
+/// Error from `ClusterPool::record_admission`.
+#[derive(Debug, Error)]
+enum AdmissionsError {
+    #[error("admissions counter overflow")]
+    Overflow,
+}
+
 #[derive(Debug)]
 struct ClusterState {
     name: String,
@@ -122,8 +145,11 @@ impl ClusterState {
         self.max_running.load(Ordering::Relaxed)
     }
 
-    fn available(&self) -> u64 {
-        self.max_running() - self.running()
+    fn available(&self) -> Result<u64, AvailableError> {
+        let max = self.max_running();
+        let running = self.running();
+        max.checked_sub(running)
+            .ok_or(AvailableError::Underflow { running, max })
     }
 
     fn try_increment(&self) -> Result<(), IncrementError> {
@@ -131,12 +157,25 @@ impl ClusterState {
         if current >= self.max_running() {
             return Err(IncrementError::AtCapacity);
         }
-        self.running.store(current + 1, Ordering::Relaxed);
+        let next = current.checked_add(1).ok_or(IncrementError::Overflow)?;
+        self.running.store(next, Ordering::Relaxed);
         Ok(())
     }
 
-    fn decrement(&self) {
-        self.running.fetch_sub(1, Ordering::Relaxed);
+    fn decrement(&self) -> Result<(), DecrementError> {
+        let mut current = self.running.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_sub(1) else {
+                return Err(DecrementError::Underflow);
+            };
+            match self
+                .running
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
@@ -234,11 +273,20 @@ impl ClusterPool {
         Ok(())
     }
 
+    fn record_admission(&self, group: &str, cluster: &str) -> Result<(), AdmissionsError> {
+        let mut admissions = self.lock_admissions();
+        let count = admissions.entry(format!("{group}/{cluster}")).or_insert(0);
+        *count = count.checked_add(1).ok_or(AdmissionsError::Overflow)?;
+        Ok(())
+    }
+
     fn release(&self, group: &str, cluster: &str) {
         // Releasing a permit for a cluster that was since removed (reload) is a
         // legitimate no-op: the slot is already gone.
         if let Ok(state) = self.find(group, cluster) {
-            state.decrement();
+            // Underflow means the counter lost increments and is releasing below
+            // zero — an invariant violation, so fail loudly.
+            state.decrement().unwrap_or_else(|e| panic!("{e}"));
         }
     }
 
@@ -250,9 +298,12 @@ impl ClusterPool {
 
         let candidates: Vec<Candidate> = clusters
             .iter()
-            .map(|c| Candidate {
-                name: c.name.clone(),
-                available: c.available(),
+            .map(|c| {
+                let available = c.available().unwrap_or_else(|e| panic!("{e}"));
+                Candidate {
+                    name: c.name.clone(),
+                    available,
+                }
             })
             .filter(|c| c.available > 0)
             .collect();
@@ -264,12 +315,13 @@ impl ClusterPool {
             .find(|c| c.name == name)
             .ok_or(AcquireError::Busy)?;
 
-        state.try_increment().map_err(|_| AcquireError::Busy)?;
+        state.try_increment().map_err(|e| match e {
+            IncrementError::AtCapacity => AcquireError::Busy,
+            IncrementError::Overflow => panic!("running count overflow on increment"),
+        })?;
 
-        *self
-            .lock_admissions()
-            .entry(format!("{group}/{name}"))
-            .or_insert(0) += 1;
+        self.record_admission(group, &name)
+            .unwrap_or_else(|e| panic!("{e}"));
 
         Ok(Permit {
             pool: Arc::clone(self),
