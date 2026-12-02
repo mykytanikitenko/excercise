@@ -135,6 +135,8 @@ enum SetMaxRunningError {
 enum ReconcileError {
     #[error(transparent)]
     Find(#[from] FindError),
+    #[error("reconcile drift underflow/overflow: running={running} adjusted by {drift}")]
+    Drift { running: u64, drift: i128 },
 }
 
 #[derive(Debug, Error)]
@@ -162,10 +164,11 @@ struct ClusterState {
     running: AtomicU64,
     /// Total queries ever admitted to this cluster (a Prometheus counter).
     ///
-    /// Lives on the per-cluster state rather than a global pool map, so it
-    /// resets on `reload()` (which rebuilds fresh `ClusterState`s via
-    /// `build_groups`). That is more correct for Prometheus counter semantics,
-    /// where a counter is per-target and resets whenever the target restarts.
+    /// Lives on the per-cluster state rather than a global pool map. It is
+    /// preserved across `reload()` for clusters that persist (the underlying
+    /// engine target is unchanged by a capacity/config swap), and only resets
+    /// when a cluster is removed and later re-added — matching Prometheus
+    /// per-target counter semantics.
     admissions: AtomicU64,
 }
 
@@ -234,7 +237,7 @@ impl ClusterState {
 /// A named group of clusters plus the machinery that lets `acquire_timeout`
 /// waiters park until a slot frees up.
 struct Group {
-    clusters: Vec<ClusterState>,
+    clusters: Vec<Arc<ClusterState>>,
     waiters: AtomicU64,
     notify: Notify,
 }
@@ -271,7 +274,7 @@ pub struct ClusterPool {
 impl ClusterPool {
     pub fn new(config: PoolConfig) -> Arc<Self> {
         Arc::new(Self {
-            groups: ArcSwap::from_pointee(build_groups(&config)),
+            groups: ArcSwap::from_pointee(build_groups(&config, None)),
         })
     }
 
@@ -315,10 +318,46 @@ impl ClusterPool {
         F: FnOnce() -> Fut,
         Fut: Future<Output = u64>,
     {
+        self.reconcile_inner_with_hook(group, cluster, fetch, None::<fn()>)
+            .await
+    }
+
+    async fn reconcile_inner_with_hook<F, Fut, H>(
+        &self,
+        group: &str,
+        cluster: &str,
+        fetch: F,
+        hook: Option<H>,
+    ) -> Result<(), ReconcileError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = u64>,
+        H: FnOnce(),
+    {
+        // Snapshot the engine count and the gateway counter, then apply the
+        // drift as a *delta* rather than an overwrite. A blind `store(target)`
+        // would clobber any acquire/release that lands after `fetch().await`
+        // resolves; applying a constant delta through `fetch_update` composes
+        // atomically with those concurrent RMWs, preserving them.
         let target = fetch().await;
         let (g, index) = self.find(group, cluster)?;
-        g.clusters[index].running.store(target, Ordering::Relaxed);
-        Ok(())
+        let state = &g.clusters[index];
+        let current = state.running.load(Ordering::Relaxed);
+        let drift = target as i128 - current as i128;
+
+        // Test-only seam: run the caller's hook in the window between measuring
+        // the drift and applying it, so a deterministic test can force a
+        // concurrent acquire/release exactly where the overwrite bug bites.
+        if let Some(hook) = hook {
+            hook();
+        }
+
+        match state.running.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+            apply_drift(r, drift)
+        }) {
+            Ok(_) => Ok(()),
+            Err(running) => Err(ReconcileError::Drift { running, drift }),
+        }
     }
 
     fn record_admission(&self, state: &ClusterState) -> Result<(), AdmissionsError> {
@@ -336,7 +375,7 @@ impl ClusterPool {
     /// its (possibly just lowered) max_running has zero free slots: `available()`
     /// reports that as an `Underflow` error, handled here rather than panicked.
     #[cfg(feature = "bench")]
-    fn build_candidates(&self, clusters: &[ClusterState]) -> Vec<Candidate> {
+    fn build_candidates(&self, clusters: &[Arc<ClusterState>]) -> Vec<Candidate> {
         clusters
             .iter()
             .map(|c| {
@@ -475,8 +514,16 @@ impl ClusterPool {
     }
 
     /// Bonus: swap in a new config while queries are in flight.
+    ///
+    /// Preserves the live per-cluster `running` (and `admissions`) counters for
+    /// clusters that persist across the reload: their `ClusterState` is reused
+    /// and only `max_running` is updated. Only NEW clusters get a fresh state;
+    /// removed clusters are dropped (their state lives on only as long as
+    /// in-flight permits still reference the old `Arc<Group>`).
     pub fn reload(&self, config: PoolConfig) {
-        self.groups.store(Arc::new(build_groups(&config)));
+        let old = self.groups.load_full();
+        self.groups
+            .store(Arc::new(build_groups(&config, Some(old.as_ref()))));
     }
 
     /// Bonus: correct a cluster's running counter against the engine's own count.
@@ -488,6 +535,27 @@ impl ClusterPool {
         self.reconcile_inner(group, cluster, fetch)
             .await
             .expect("reconcile on unknown group/cluster");
+    }
+
+    /// Test-only seam: run `reconcile` with a hook injected between measuring
+    /// the drift and applying it. Lets a deterministic test force a concurrent
+    /// acquire/release into the exact window where the overwrite bug lives.
+    /// NOT part of the public API.
+    #[doc(hidden)]
+    pub async fn reconcile_with_hook<F, Fut, H>(
+        &self,
+        group: &str,
+        cluster: &str,
+        fetch: F,
+        hook: H,
+    ) where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = u64>,
+        H: FnOnce(),
+    {
+        self.reconcile_inner_with_hook(group, cluster, fetch, Some(hook))
+            .await
+            .expect("reconcile_with_hook on unknown group/cluster");
     }
 }
 
@@ -537,14 +605,46 @@ impl AdmissionControl for ClusterPool {
     }
 }
 
-fn build_groups(config: &PoolConfig) -> HashMap<String, Arc<Group>> {
+/// Apply a signed drift to a `running` count. Returns `None` on underflow or
+/// overflow — a drift large enough to push the counter outside the `u64` range
+/// is an invariant violation the caller reports as a `ReconcileError::Drift`.
+fn apply_drift(running: u64, drift: i128) -> Option<u64> {
+    let next = running as i128 + drift;
+    if (0..=u64::MAX as i128).contains(&next) {
+        Some(next as u64)
+    } else {
+        None
+    }
+}
+
+fn build_groups(
+    config: &PoolConfig,
+    old: Option<&HashMap<String, Arc<Group>>>,
+) -> HashMap<String, Arc<Group>> {
     config
         .groups
         .iter()
         .map(|(group, clusters)| {
-            let states: Vec<ClusterState> = clusters
+            let old_group = old.and_then(|m| m.get(group));
+            let states: Vec<Arc<ClusterState>> = clusters
                 .iter()
-                .map(|c| ClusterState::new(c))
+                .map(|c| {
+                    // Reuse the live state for a cluster present in BOTH the old
+                    // and new config, updating only its capacity. This keeps
+                    // `running` and `admissions` intact, so in-flight permits
+                    // (holding the old `Arc<Group>`) decrement the SAME counter
+                    // that new admissions increment — the cluster cannot
+                    // transiently run above its cap. Fresh state only for NEW
+                    // clusters.
+                    if let Some(existing) = old_group
+                        .and_then(|g| g.clusters.iter().find(|s| s.name == c.name))
+                    {
+                        existing.max_running.store(c.max_running, Ordering::Relaxed);
+                        Arc::clone(existing)
+                    } else {
+                        Arc::new(ClusterState::new(c))
+                    }
+                })
                 .collect();
             (
                 group.clone(),
